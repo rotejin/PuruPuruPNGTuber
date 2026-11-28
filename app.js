@@ -815,12 +815,17 @@
   let obsLastEventId = "";
   // 読み込み済みのスナップショットの createdAt。再接続の時に送り直された同じ物は、画像を読み直さない。
   let obsAppliedSnapshotCreatedAt = "";
-  // 起動の読み込み（既定のキャラ）が終わるまで、スナップショットの読み込みを待たせる。
-  // サーバーは接続の直後に最新を送り直すので、先に当てると、後から既定のキャラで上書きされてしまう。
+  // OBS の画面で、スナップショットとプリセット（config）を、届いた順に 1 つずつ当てる列。
+  // スナップショットにもプリセットが入っているので、並べないと、後から終わった古いスナップショットが新しいプリセットを上書きする。
+  // 起動の読み込み（既定のキャラ）が終わるまでは待たせる。サーバーは接続の直後に最新を送り直すので、
+  // 先に当てると、後から既定のキャラで上書きされてしまう。
   let resolveObsSnapshotLoadsReady = null;
-  let obsSnapshotLoadChain = new Promise((resolve) => {
+  let obsApplyChain = new Promise((resolve) => {
     resolveObsSnapshotLoadsReady = resolve;
   }).then(() => false);
+  // SSE で config を受け取ったか。受け取っていれば、起動時の config の取得は当てない（一度も設定されていない時も
+  // サーバーは既定の "light" を返すので、後から当てると、スナップショットのプリセットを間違って上書きする）。
+  let obsConfigEventReceived = false;
   let animationSeconds = 0;
   let motionFrameId = 0;
   let headOffsetCacheFrame = -1;
@@ -6856,19 +6861,21 @@
     if (id) obsLastEventId = id;
   }
 
-  // スナップショットの読み込みを 1 本ずつ順に行い、読み込み済みと同じ物（createdAt が同じ）は読み直さない。
+  function enqueueObsApply(task) {
+    obsApplyChain = obsApplyChain.catch(() => false).then(task);
+    return obsApplyChain;
+  }
+
+  // スナップショットの読み込み。読み込み済みと同じ物（createdAt が同じ）は読み直さない。
   // 再接続のたびにサーバーが最新を送り直すので、起動直後の読み込みと重なっても、画像の読み直しは 1 回で済む。
   function requestObsSnapshotLoad(expectedCreatedAt = "", options = null) {
     const onlyIfNothingApplied = Boolean(options?.onlyIfNothingApplied);
-    obsSnapshotLoadChain = obsSnapshotLoadChain
-      .catch(() => false)
-      .then(() => {
-        if (expectedCreatedAt && expectedCreatedAt === obsAppliedSnapshotCreatedAt) return true;
-        // 起動時の読み込み: 接続の直後に送り直されたイベントで当て済みなら、取り直さない。
-        if (onlyIfNothingApplied && obsAppliedSnapshotCreatedAt) return true;
-        return loadObsSnapshotIfAvailable();
-      });
-    return obsSnapshotLoadChain;
+    return enqueueObsApply(() => {
+      if (expectedCreatedAt && expectedCreatedAt === obsAppliedSnapshotCreatedAt) return true;
+      // 起動時の読み込み: 接続の直後に送り直されたイベントで当て済みなら、取り直さない。
+      if (onlyIfNothingApplied && obsAppliedSnapshotCreatedAt) return true;
+      return loadObsSnapshotIfAvailable();
+    });
   }
 
   function connectObsEventSource() {
@@ -6908,7 +6915,10 @@
       es.addEventListener("config", (event) => {
         try {
           rememberObsEventId(event);
-          applyObsPresetConfig(sanitizeImportedJsonValue(JSON.parse(event.data)), { announce: true });
+          const config = sanitizeImportedJsonValue(JSON.parse(event.data));
+          obsConfigEventReceived = true;
+          // 読み込み中のスナップショットの後に当てる（届いた順＝サーバーの番号の順）。
+          void enqueueObsApply(() => applyObsPresetConfig(config, { announce: true }));
         } catch (error) {
           console.warn("OBS config parse failed", error);
         }
@@ -14545,7 +14555,11 @@
       await new Promise((resolve) => requestAnimationFrame(resolve));
       if (!OBS_MODE) await initializeCharacterLibraryAfterAssetsReady();
       resolveObsSnapshotLoadsReady?.();
-      return Promise.all([requestObsSnapshotLoad("", { onlyIfNothingApplied: true }), loadObsConfigIfAvailable()]);
+      // 起動時は、プリセット → スナップショットの順に当てる（SSE でまだ何も届いていない時の、今までと同じ順）。
+      return Promise.all([
+        enqueueObsApply(() => (obsConfigEventReceived ? true : loadObsConfigIfAvailable())),
+        requestObsSnapshotLoad("", { onlyIfNothingApplied: true }),
+      ]);
     })
     .catch((error) => {
       resolveObsSnapshotLoadsReady?.();
