@@ -225,6 +225,9 @@
   const AVATAR_ASSET_THUMBNAIL_VERSION = "composite-v1";
   const DEMO_AVATAR_DEFAULT_SETTINGS_MIGRATION_VERSION = "github-main-2026-07-03";
   const MAX_ITEM_IMAGE_FILE_SIZE = 3 * 1024 * 1024;
+  // 以前の版は、透明な余白を切って描き直したアイテムが 3MB を越えても、そのまま保存・書き出していた
+  // （減色 PNG は描き直すと数倍になる）。その .purupuru も読めるよう、パッケージの中のアイテムは広めに受け付ける。
+  const MAX_PACKAGE_ITEM_IMAGE_FILE_SIZE = 12 * 1024 * 1024;
   const MAX_OBS_SNAPSHOT_JSON_BYTES = 24 * 1024 * 1024;
   const MAX_OBS_SNAPSHOT_AVATAR_IMAGE_DATA_URL_SIZE = 12 * 1024 * 1024;
   const MOUTH_CROSSFADE_DEFAULT_MS = 0;
@@ -249,6 +252,10 @@
   const HAIR_TINT_CACHE_LIMIT = 8;
   const PNG_DATA_URL_PREFIX = "data:image/png;base64,";
   const PNG_BASE64_SIGNATURE = "iVBORw0KGgo";
+  // OBS のスナップショットの中のアイテム（Data URL）は、パッケージから読めるアイテム（12MB）をそのまま送れる大きさまで。
+  // アバター画像は今まで通り 1 枚 12MB（Data URL）まで。全体は MAX_OBS_SNAPSHOT_JSON_BYTES（24MB）まで。
+  const MAX_OBS_SNAPSHOT_ITEM_IMAGE_DATA_URL_SIZE = PNG_DATA_URL_PREFIX.length + Math.ceil(MAX_PACKAGE_ITEM_IMAGE_FILE_SIZE / 3) * 4;
+  const MAX_OBS_SNAPSHOT_DATA_URL_SIZE = Math.max(MAX_OBS_SNAPSHOT_AVATAR_IMAGE_DATA_URL_SIZE, MAX_OBS_SNAPSHOT_ITEM_IMAGE_DATA_URL_SIZE);
   const ITEM_LAYER_SLOTS = {
     stageBack: { label: "背景固定", anchor: "stage" },
     characterBack: { label: "キャラ背面", anchor: "character" },
@@ -1114,7 +1121,7 @@
     return true;
   }
 
-  function sanitizeImportedJsonValue(value, depth = 0, budget = null) {
+  function sanitizeImportedJsonValue(value, depth = 0, budget = null, maxDataUrlLength = MAX_JSON_DATA_URL_STRING_LENGTH) {
     const counter = budget || { nodes: 0 };
     counter.nodes += 1;
     if (counter.nodes > MAX_JSON_NODE_COUNT) {
@@ -1124,7 +1131,7 @@
       throw new Error("設定ファイルの階層が深すぎます。");
     }
     const maxStringLength = (typeof value === "string" && value.startsWith(PNG_DATA_URL_PREFIX))
-      ? MAX_JSON_DATA_URL_STRING_LENGTH
+      ? maxDataUrlLength
       : MAX_JSON_STRING_LENGTH;
     if (typeof value === "string" && value.length > maxStringLength) {
       throw new Error("設定ファイル内の文字列が大きすぎます。");
@@ -1133,7 +1140,7 @@
       if (value.length > MAX_JSON_ARRAY_LENGTH) {
         throw new Error("設定ファイルの配列が大きすぎます。");
       }
-      return value.map((item) => sanitizeImportedJsonValue(item, depth + 1, counter));
+      return value.map((item) => sanitizeImportedJsonValue(item, depth + 1, counter, maxDataUrlLength));
     }
     if (value && typeof value === "object") {
       const entries = Object.entries(value);
@@ -1143,7 +1150,7 @@
       const sanitized = Object.create(null);
       for (const [key, child] of entries) {
         if (FORBIDDEN_JSON_KEYS.has(key)) continue;
-        sanitized[key] = sanitizeImportedJsonValue(child, depth + 1, counter);
+        sanitized[key] = sanitizeImportedJsonValue(child, depth + 1, counter, maxDataUrlLength);
       }
       return sanitized;
     }
@@ -1776,11 +1783,12 @@
     return { w, h };
   }
 
-  function validateItemImageU8(u8, name = "PNGアイテム") {
+  function validateItemImageU8(u8, name = "PNGアイテム", maxBytes = MAX_ITEM_IMAGE_FILE_SIZE) {
     // ファイルピッカー経由（MAX_ITEM_IMAGE_FILE_SIZE + validateItemImageDimensions）と
     // 上限を揃えるため、.purupuru パッケージ内アイテムもデコード前に検証する。
-    if (u8.length > MAX_ITEM_IMAGE_FILE_SIZE) {
-      const maxMbText = Math.floor(MAX_ITEM_IMAGE_FILE_SIZE / (1024 * 1024));
+    // パッケージは、以前の版が書き出した大きめのアイテムも読めるよう、呼び出し側で上限を広げる。
+    if (u8.length > maxBytes) {
+      const maxMbText = Math.floor(maxBytes / (1024 * 1024));
       throw new Error(`${name} のファイルサイズが大きすぎます。${maxMbText}MB以下のPNGにしてください。`);
     }
     const { w, h } = pngU8Dimensions(u8, name);
@@ -2094,7 +2102,7 @@
         const itemPath = assertSafePackagePath(layer.file);
         const itemU8 = unzipped[itemPath];
         if (!itemU8) return layer;
-        validateItemImageU8(itemU8, itemPath);
+        validateItemImageU8(itemU8, itemPath, MAX_PACKAGE_ITEM_IMAGE_FILE_SIZE);
         itemImageBytesTotal += itemU8.length;
         if (itemImageBytesTotal > MAX_PURUPURU_UNZIPPED_SIZE) {
           throw new Error("PNGアイテムの合計が大きすぎます。");
@@ -2453,6 +2461,21 @@
     });
   }
 
+  // Data URL を戻さずに、base64 の長さから PNG のバイト数を出す。最大の寸法の画像では描き直しが数十 MB になり、
+  // 戻すと、まだ残っているキャンバスと画素の上に同じ大きさの領域を 2 つ余分に取ってしまう。
+  function pngDataUrlByteLength(dataUrl) {
+    const raw = String(dataUrl || "");
+    const comma = raw.indexOf(",");
+    if (comma < 0) return 0;
+    const base64Length = raw.length - comma - 1;
+    const padding = raw.endsWith("==") ? 2 : (raw.endsWith("=") ? 1 : 0);
+    return Math.max(0, Math.floor((base64Length * 3) / 4) - padding);
+  }
+
+  function trimmedItemFitsImportLimit(dataUrl) {
+    return pngDataUrlByteLength(dataUrl) <= MAX_ITEM_IMAGE_FILE_SIZE;
+  }
+
   async function trimTransparentItemImage(image, src, name = "PNGアイテム") {
     const width = image?.naturalWidth || image?.width || 0;
     const height = image?.naturalHeight || image?.height || 0;
@@ -2497,6 +2520,9 @@
     trimmedCtx.drawImage(canvas, minX, minY, cropW, cropH, 0, 0, cropW, cropH);
 
     const trimmedSrc = await canvasToPngDataUrl(trimmedCanvas, name);
+    // 描き直した PNG は元より大きくなることがある（減色 PNG は数倍）。取り込みの上限を越える時は、
+    // 取り込みで 3MB 以下と確かめた元の PNG を使う。越えたまま保存すると、書き出した .purupuru が読めなくなる。
+    if (!trimmedItemFitsImportLimit(trimmedSrc)) return { image, src, trimmed: false };
     const trimmedImage = await loadItemImageFromSrc(trimmedSrc, name);
     return {
       image: trimmedImage,
@@ -6903,6 +6929,27 @@
     };
   }
 
+  // OBS 側（loadObsSnapshotIfAvailable）と同じ決まりで、送る前に確かめる。
+  // 通らない物を送ると、編集画面では「反映しました」と出るのに、OBS には出ない。
+  function assertObsSnapshotLoadable(snapshot) {
+    const avatarMbText = Math.floor(MAX_OBS_SNAPSHOT_AVATAR_IMAGE_DATA_URL_SIZE / (1024 * 1024));
+    const itemMbText = Math.floor(MAX_OBS_SNAPSHOT_ITEM_IMAGE_DATA_URL_SIZE / (1024 * 1024));
+    const refuse = (reason) => {
+      throw new Error(`OBS側で読み込めないため、送りませんでした（${reason}）。Data URL で、アバター画像は1枚あたり約${avatarMbText}MB・PNGアイテムは約${itemMbText}MBまでです。大きな画像を小さくしてから再実行してください。`);
+    };
+    try {
+      sanitizeImportedJsonValue(snapshot, 0, null, MAX_OBS_SNAPSHOT_DATA_URL_SIZE);
+    } catch (error) {
+      refuse((error instanceof Error ? error.message : String(error)).replace(/。$/, ""));
+    }
+    for (const [key, src] of Object.entries(snapshot?.avatarImages || {})) {
+      if (String(src || "").length > MAX_OBS_SNAPSHOT_AVATAR_IMAGE_DATA_URL_SIZE) refuse(`アバター画像 ${key} が大きすぎます`);
+    }
+    for (const layer of snapshot?.settings?.itemLayers || []) {
+      if (String(layer?.src || "").length > MAX_OBS_SNAPSHOT_ITEM_IMAGE_DATA_URL_SIZE) refuse(`PNGアイテム ${layer?.name || ""} が大きすぎます`);
+    }
+  }
+
   async function pushObsSnapshot() {
     const now = performance.now();
     if (obsSnapshotPostPending) {
@@ -6915,12 +6962,15 @@
     }
     obsSnapshotPostPending = true;
     lastObsSnapshotPostAt = now;
+    let requestStarted = false;
     try {
       const snapshot = await buildObsSnapshotPayload();
+      assertObsSnapshotLoadable(snapshot);
       const body = JSON.stringify(snapshot);
       if (new Blob([body]).size > MAX_OBS_SNAPSHOT_JSON_BYTES) {
         throw new Error("OBSスナップショットが大きすぎます。PNGアイテムを減らしてから再実行してください。");
       }
+      requestStarted = true;
       const response = await fetch("/api/obs/snapshot", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -6933,8 +6983,10 @@
       return true;
     } catch (error) {
       console.warn("OBS反映に失敗しました。", error);
-      setObsStatus("OBS反映に失敗しました。ローカルサーバー経由で開いているか確認してください。");
-      setEditStatus(error instanceof Error ? error.message : "OBS反映に失敗しました。");
+      const message = error instanceof Error ? error.message : "OBS反映に失敗しました。";
+      // 送る前に止めた時（大きすぎる画像など）は、サーバーの案内ではなく本当の理由を出す。
+      setObsStatus(requestStarted ? "OBS反映に失敗しました。ローカルサーバー経由で開いているか確認してください。" : message);
+      setEditStatus(message);
       return false;
     } finally {
       obsSnapshotPostPending = false;
@@ -6999,7 +7051,9 @@
     try {
       const response = await fetch("/api/obs/snapshot", { cache: "no-store" });
       if (!response.ok) return false;
-      const snapshot = sanitizeImportedJsonValue(await response.json());
+      // 画像の Data URL は、アイテムの上限まで受け付ける（アバター画像は loadImageFromDataUrl が 1 枚 12MB で確かめる）。
+      // 一律の 5MB だと、編集画面が送れた大きめの画像（PNG で約 3.75MB 以上）を、ここで断っていた。
+      const snapshot = sanitizeImportedJsonValue(await response.json(), 0, null, MAX_OBS_SNAPSHOT_DATA_URL_SIZE);
       return await applyObsSnapshot(snapshot);
     } catch (error) {
       console.warn("OBS snapshot load failed", error);
