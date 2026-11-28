@@ -1,8 +1,22 @@
-# Changelog
+# 変更履歴 / Changelog
 
+このプロジェクトの主な変更を記録します。
 All notable changes to PuruPuru PNGTuber will be documented here.
 
 ## Unreleased
+
+アプリの動きは、v0.1.0 と同じです。 / The app behaves the same as v0.1.0.
+
+- セキュリティポリシー、サポート、開発への参加の案内、Issue と Pull Request のテンプレートを、日本語と英語の併記にし、公開前のままだった記述を直した。作者の連絡先（X）を足した。
+- GitHub Actions を更新した（checkout v7.0.1、setup-python v7.1.0、setup-node v7.1.0）。
+- 白紙の Issue を作れないようにし、テンプレートから選ぶ形にした。
+- CI が、Pull Request のたびに 2 回走っていたのを、1 回にした（push での実行を `main` だけにした）。
+
+Made the security, support and contributing guides and the issue and pull request templates bilingual (Japanese and English), removed wording left over from before the public release, and added the author's contact (X). Updated GitHub Actions (checkout v7.0.1, setup-python v7.1.0, setup-node v7.1.0). Blank issues are disabled; choose a template instead.
+
+## [0.1.0] - 2026-07-04
+
+最初の公開版です。 / First public release.
 
 - Enriched hair spring physics for a snappier, more elastic look (reference-video based): stiffer tip springs with lower damping ratio (★5), vertical squash-and-stretch that fans hair outward on downward head motion (★9), and an S-curve bend term that propagates head motion from root to tip as a whip-like wave (★10).
 - Added the "draw a new character" feature: paint face, eye, mouth, and hair layers in the browser and auto-compose the six expression PNGs into a new character, with brush stabilization, pen pressure, zoom/pan, expression previews, and keyboard shortcuts.
@@ -19,3 +33,5 @@ All notable changes to PuruPuru PNGTuber will be documented here.
 - Added public-facing documentation, support, security, contribution, and GitHub template files.
 - Switched software code and documentation text to Apache License 2.0.
 - Kept bundled visual assets under a separate asset license.
+
+[0.1.0]: https://github.com/rotejin/PuruPuruPNGTuber/releases/tag/v0.1.0

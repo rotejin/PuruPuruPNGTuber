@@ -4,10 +4,12 @@
 <p align="center"><strong>Expression PNGs + front hair + back hair = a richer moving PNGTuber avatar.</strong></p>
 
 <p align="center">
+  <a href="https://github.com/rotejin/PuruPuruPNGTuber/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/rotejin/PuruPuruPNGTuber/actions/workflows/ci.yml/badge.svg"></a>
   <img alt="License: Apache-2.0" src="https://img.shields.io/badge/License-Apache--2.0-blue">
   <img alt="Runs locally" src="https://img.shields.io/badge/Runs-locally-brightgreen">
   <img alt="PNG only" src="https://img.shields.io/badge/Avatar-PNG%20only-orange">
   <a href="https://github.com/sponsors/rotejin"><img alt="Sponsor rotejin" src="https://img.shields.io/badge/Sponsor-rotejin-ea4aaa?logo=githubsponsors&logoColor=white"></a>
+  <a href="https://x.com/rotejin"><img alt="X: @rotejin" src="https://img.shields.io/badge/X-%40rotejin-000000?logo=x&logoColor=white"></a>
 </p>
 
 <p align="center">

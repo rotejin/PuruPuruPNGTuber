@@ -1,18 +1,19 @@
-name: Bug report
-description: Report a reproducible bug
-title: "[Bug]: "
+name: 不具合の報告 / Bug report
+description: 開かない、動きや表示がおかしい / Report a reproducible bug
+title: "[不具合]: "
 labels:
   - bug
 body:
   - type: markdown
     attributes:
       value: |
+        報告ありがとうございます。Issue は誰でも見られます。個人情報や、公開したくない素材は貼らないでください。
         Thanks for reporting a bug. Remove private assets or personal information before posting.
 
   - type: textarea
     id: summary
     attributes:
-      label: Summary
+      label: 何が起きたか / Summary
       description: What happened?
     validations:
       required: true
@@ -20,48 +21,48 @@ body:
   - type: textarea
     id: steps
     attributes:
-      label: Steps to reproduce
-      description: List the exact steps.
+      label: 再現の手順 / Steps to reproduce
+      description: 行った操作を、順に書いてください / List the exact steps.
       placeholder: |
-        1. Start the local server
-        2. Open ...
-        3. Click ...
+        1. run_local_server.bat で起動 / Start the local server
+        2. ... を開く / Open ...
+        3. ... を押す / Click ...
     validations:
       required: true
 
   - type: textarea
     id: expected
     attributes:
-      label: Expected behavior
+      label: 期待した動き / Expected behavior
     validations:
       required: true
 
   - type: textarea
     id: actual
     attributes:
-      label: Actual behavior
+      label: 実際の動き / Actual behavior
     validations:
       required: true
 
   - type: dropdown
     id: area
     attributes:
-      label: Area
+      label: どの部分か / Area
       options:
-        - Avatar rendering
-        - Face tracking
-        - Mouth animation
-        - OBS mode
-        - Character setup
-        - Documentation
-        - Other
+        - アバターの表示・動き / Avatar rendering
+        - 顔の追跡（カメラ） / Face tracking
+        - 口パク・マイク / Mouth animation
+        - OBS モード / OBS mode
+        - キャラクターの設定・素材 / Character setup
+        - ドキュメント / Documentation
+        - その他 / Other
     validations:
       required: true
 
   - type: input
     id: browser
     attributes:
-      label: Browser
+      label: ブラウザとバージョン / Browser
       placeholder: Chrome 126, Edge 126, etc.
     validations:
       required: false
@@ -69,7 +70,7 @@ body:
   - type: input
     id: os
     attributes:
-      label: Operating system
+      label: OS / Operating system
       placeholder: Windows 11, macOS, Ubuntu, etc.
     validations:
       required: false
@@ -77,7 +78,7 @@ body:
   - type: textarea
     id: logs
     attributes:
-      label: Console output or screenshots
-      description: Remove private information before posting.
+      label: コンソールの出力・スクリーンショット / Console output or screenshots
+      description: 個人情報を消してから貼ってください / Remove private information before posting.
     validations:
       required: false

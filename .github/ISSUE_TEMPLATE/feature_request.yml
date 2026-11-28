@@ -1,13 +1,13 @@
-name: Feature request
-description: Suggest an improvement
-title: "[Feature]: "
+name: 要望 / Feature request
+description: こんな機能や動きがほしい / Suggest an improvement
+title: "[要望]: "
 labels:
   - enhancement
 body:
   - type: textarea
     id: problem
     attributes:
-      label: Problem
+      label: 困っていること・したいこと / Problem
       description: What problem would this solve?
     validations:
       required: true
@@ -15,7 +15,7 @@ body:
   - type: textarea
     id: proposal
     attributes:
-      label: Proposed solution
+      label: ほしい機能や動き / Proposed solution
       description: Describe the feature or improvement.
     validations:
       required: true
@@ -23,21 +23,21 @@ body:
   - type: textarea
     id: alternatives
     attributes:
-      label: Alternatives considered
+      label: ほかに考えた方法 / Alternatives considered
     validations:
       required: false
 
   - type: dropdown
     id: area
     attributes:
-      label: Area
+      label: どの部分か / Area
       options:
-        - Avatar rendering
-        - Face tracking
-        - Mouth animation
-        - OBS mode
-        - Character setup
-        - Documentation
-        - Other
+        - アバターの表示・動き / Avatar rendering
+        - 顔の追跡（カメラ） / Face tracking
+        - 口パク・マイク / Mouth animation
+        - OBS モード / OBS mode
+        - キャラクターの設定・素材 / Character setup
+        - ドキュメント / Documentation
+        - その他 / Other
     validations:
       required: true
