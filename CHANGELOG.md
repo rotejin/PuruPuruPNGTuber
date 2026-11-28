@@ -10,6 +10,7 @@ All notable changes to PuruPuru PNGTuber will be documented here.
 - セキュリティポリシー、サポート、開発への参加の案内、Issue と Pull Request のテンプレートを、日本語と英語の併記にし、公開前のままだった記述を直した。作者の連絡先（X）を足した。
 - GitHub Actions を更新した（checkout v7.0.1、setup-python v7.1.0、setup-node v7.1.0）。
 - 白紙の Issue を作れないようにし、テンプレートから選ぶ形にした。
+- CI が、Pull Request のたびに 2 回走っていたのを、1 回にした（push での実行を `main` だけにした）。
 
 Made the security, support and contributing guides and the issue and pull request templates bilingual (Japanese and English), removed wording left over from before the public release, and added the author's contact (X). Updated GitHub Actions (checkout v7.0.1, setup-python v7.1.0, setup-node v7.1.0). Blank issues are disabled; choose a template instead.
 
