@@ -1023,6 +1023,25 @@ class ProjectStaticTests(unittest.TestCase):
         revive_body = self.js_function_body(app, "async function reviveItemLayer(")
         self.assertNotIn("trimTransparentItemImage", revive_body)
 
+    def test_saved_items_and_obs_snapshots_stay_loadable(self) -> None:
+        app = self.read_text("app.js")
+        # 描き直したアイテムが 3MB を越える時は、元の PNG を使う（書き出した .purupuru が読めなくなるため）。
+        trim_body = self.js_function_body(app, "async function trimTransparentItemImage(")
+        fits_check = "if (!trimmedItemFitsImportLimit(trimmedSrc)) return { image, src, trimmed: false };"
+        self.assertIn(fits_check, trim_body)
+        self.assertLess(trim_body.index(fits_check), trim_body.index("await loadItemImageFromSrc(trimmedSrc, name)"))
+        # 以前の版が書き出した大きめのアイテムも、パッケージから読める。
+        parse_body = self.js_function_body(app, "async function parsePuruPuruPackageBlob(")
+        self.assertIn("validateItemImageU8(itemU8, itemPath, MAX_PACKAGE_ITEM_IMAGE_FILE_SIZE)", parse_body)
+        # OBS 側は 1 枚 12MB まで受け付け、編集画面は送る前に同じ決まりで確かめる。
+        load_body = self.js_function_body(app, "async function loadObsSnapshotIfAvailable(")
+        self.assertIn(
+            "sanitizeImportedJsonValue(await response.json(), 0, null, MAX_OBS_SNAPSHOT_AVATAR_IMAGE_DATA_URL_SIZE)",
+            load_body,
+        )
+        push_body = self.js_function_body(app, "async function pushObsSnapshot(")
+        self.assertLess(push_body.index("assertObsSnapshotLoadable(snapshot);"), push_body.index('fetch("/api/obs/snapshot"'))
+
     def test_hair_visibility_toggle_hides_original_hair_only(self) -> None:
         app = self.read_text("app.js")
         html = self.read_text("index.html")
