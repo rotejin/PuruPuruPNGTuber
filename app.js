@@ -7834,9 +7834,113 @@
     return highlightEyesRaw;
   }
 
+  // 「自動でおまかせ」の瞳位置: 目を開けた画像と閉じた画像の違う所から、左右の瞳の中心を推定する。
+  // （以前は画像を見ずに 1024×1536 用の固定の位置へ置いていたので、ほかの大きさのキャラでは顎や胸に印が飛んだ。）
+  // 違いが一番大きいのは、まぶた・まつ毛（瞳より上・目尻側）なので、目の間隔に対して少し下・内側へ戻す。
+  const EYE_ESTIMATE_MAX_EDGE = 512;
+  const EYE_ESTIMATE_DOWN_SHIFT = 0.08;
+  const EYE_ESTIMATE_INWARD_SHIFT = 0.04;
+
+  function eyeCentersFromPixelDifference(openPixels, closedPixels, width, height) {
+    const count = width * height;
+    if (!count || openPixels?.length !== count * 4 || closedPixels?.length !== count * 4) return null;
+    const diff = new Float32Array(count);
+    let maxDiff = 0;
+    for (let p = 0, i = 0; p < count; p += 1, i += 4) {
+      const d = Math.abs(openPixels[i] - closedPixels[i])
+        + Math.abs(openPixels[i + 1] - closedPixels[i + 1])
+        + Math.abs(openPixels[i + 2] - closedPixels[i + 2])
+        + Math.abs(openPixels[i + 3] - closedPixels[i + 3]) * 0.5;
+      diff[p] = d;
+      if (d > maxDiff) maxDiff = d;
+    }
+    if (maxDiff <= 0) return null;
+    const threshold = Math.max(24, maxDiff * 0.18);
+    // 左右の境目は、違いの重みつきの横の中心。
+    let sumX = 0;
+    let sumWeight = 0;
+    for (let p = 0; p < count; p += 1) {
+      if (diff[p] < threshold) continue;
+      sumX += (p % width) * diff[p];
+      sumWeight += diff[p];
+    }
+    if (sumWeight <= 0) return null;
+    const splitX = sumX / sumWeight;
+    const sides = [{ x: 0, y: 0, n: 0 }, { x: 0, y: 0, n: 0 }];
+    for (let p = 0; p < count; p += 1) {
+      if (diff[p] < threshold) continue;
+      const x = p % width;
+      const side = sides[x < splitX ? 0 : 1];
+      side.x += x + 0.5;
+      side.y += Math.floor(p / width) + 0.5;
+      side.n += 1;
+    }
+    const minPixels = Math.max(8, Math.round(count * 0.0002));
+    if (sides.some((side) => side.n < minPixels)) return null;
+    const [left, right] = sides.map((side) => ({ x: side.x / side.n, y: side.y / side.n }));
+    const dx = right.x - left.x;
+    const dy = right.y - left.y;
+    // 左右に 1 つずつ、ほぼ同じ高さに無い時（片目だけ・別の所の違いなど）は、推定しない。
+    if (dx < width * 0.04 || Math.abs(dy) > dx * 0.35) return null;
+    // 左右の間（境目の前後、左右の間隔の 10%）は、本物の目なら違いがほぼ無い。1 つの違いを割っただけの時は、ここに集まる。
+    let middle = 0;
+    for (let p = 0; p < count; p += 1) {
+      if (diff[p] >= threshold && Math.abs((p % width) - splitX) < dx * 0.1) middle += 1;
+    }
+    if (middle > (sides[0].n + sides[1].n) * 0.02) return null;
+    const distance = Math.hypot(dx, dy);
+    const down = distance * EYE_ESTIMATE_DOWN_SHIFT;
+    const inward = distance * EYE_ESTIMATE_INWARD_SHIFT;
+    return [
+      { x: left.x + inward, y: left.y + down },
+      { x: right.x - inward, y: right.y + down },
+    ];
+  }
+
+  function estimateEyeCentersFromExpressionImages(openImage, closedImage) {
+    const width = openImage?.naturalWidth || openImage?.width || 0;
+    const height = openImage?.naturalHeight || openImage?.height || 0;
+    const closedWidth = closedImage?.naturalWidth || closedImage?.width || 0;
+    const closedHeight = closedImage?.naturalHeight || closedImage?.height || 0;
+    if (!width || !height || width !== closedWidth || height !== closedHeight) return null;
+    const scale = Math.min(1, EYE_ESTIMATE_MAX_EDGE / Math.max(width, height));
+    const w = Math.max(1, Math.round(width * scale));
+    const h = Math.max(1, Math.round(height * scale));
+    const readPixels = (image) => {
+      const workCanvas = document.createElement("canvas");
+      workCanvas.width = w;
+      workCanvas.height = h;
+      const workCtx = workCanvas.getContext("2d", { willReadFrequently: true });
+      if (!workCtx) return null;
+      workCtx.drawImage(image, 0, 0, w, h);
+      return workCtx.getImageData(0, 0, w, h).data;
+    };
+    try {
+      const centers = eyeCentersFromPixelDifference(readPixels(openImage), readPixels(closedImage), w, h);
+      return centers ? normalizeEyeCenters(centers.map((p) => ({ x: p.x / scale, y: p.y / scale }))) : null;
+    } catch (error) {
+      console.warn("瞳位置の推定に失敗しました。", error);
+      return null;
+    }
+  }
+
+  function fallbackEyeCentersForAvatar() {
+    // 1024×1536 では以前と同じ位置。ほかの大きさは比で置く（画像を見ない、仮の位置）。
+    const sx = CROP.w / DEFAULT_AVATAR_IMAGE_SIZE.w;
+    const sy = CROP.h / DEFAULT_AVATAR_IMAGE_SIZE.h;
+    return DEFAULT_EYE_CENTERS.map((p) => ({ x: p.x * sx, y: p.y * sy }));
+  }
+
   function autoDetectEyeCenters() {
-    highlightEyesRaw = cloneEyeCenters(DEFAULT_EYE_CENTERS);
-    setEyeSetupStatus("瞳位置を自動でおまかせしました。合わない場合は編集ONで黒目や虹彩の中心へドラッグしてください。");
+    const estimated = estimateEyeCentersFromExpressionImages(images.eyesOpenMouthClosed, images.eyesClosedMouthClosed);
+    if (estimated) {
+      highlightEyesRaw = cloneEyeCenters(estimated);
+      setEyeSetupStatus("目を開けた画像と閉じた画像の違いから、瞳位置を推定しました。ずれる時は編集ONで黒目や虹彩の中心へドラッグしてください。");
+      return true;
+    }
+    highlightEyesRaw = cloneEyeCenters(fallbackEyeCentersForAvatar());
+    setEyeSetupStatus("瞳位置を画像から推定できなかったため、仮の位置に置きました。編集ONで黒目や虹彩の中心へドラッグしてください。");
+    return true;
   }
 
   function saveEyeSetup() {
