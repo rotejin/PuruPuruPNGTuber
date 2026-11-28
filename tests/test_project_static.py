@@ -1578,6 +1578,28 @@ class ProjectStaticTests(unittest.TestCase):
         )
         self.assertIn("hairBundleFocus = normalizeHairBundleFocus(originalHairFocus);", app)
 
+    def test_eye_auto_placement_estimates_from_expression_images(self) -> None:
+        app = self.read_text("app.js")
+        # 瞳の「自動でおまかせ」は、目を開けた画像と閉じた画像の違いから推定し、できない時だけ仮の位置に置く。
+        auto_body = self.js_function_body(app, "function autoDetectEyeCenters(")
+        self.assertIn(
+            "estimateEyeCentersFromExpressionImages(images.eyesOpenMouthClosed, images.eyesClosedMouthClosed)",
+            auto_body,
+        )
+        self.assertIn("fallbackEyeCentersForAvatar()", auto_body)
+        self.assertNotIn("cloneEyeCenters(DEFAULT_EYE_CENTERS)", auto_body)
+        # まぶた・まつ毛の分の補正（同梱の 3 キャラで、保存済みの瞳位置との差が目の間隔の 1 割未満になる値）。
+        self.assertIn("const EYE_ESTIMATE_DOWN_SHIFT = 0.08;", app)
+        self.assertIn("const EYE_ESTIMATE_INWARD_SHIFT = 0.04;", app)
+        # 仮の位置は、1024×1536 では以前と同じ・ほかの大きさは比で置く。
+        fallback_body = self.js_function_body(app, "function fallbackEyeCentersForAvatar(")
+        self.assertIn("CROP.w / DEFAULT_AVATAR_IMAGE_SIZE.w", fallback_body)
+        self.assertIn("CROP.h / DEFAULT_AVATAR_IMAGE_SIZE.h", fallback_body)
+        # 画像を読む所で失敗しても（キャンバスが使えない等）、推定しないだけにする。
+        estimate_body = self.js_function_body(app, "function estimateEyeCentersFromExpressionImages(")
+        self.assertIn("catch (error)", estimate_body)
+        self.assertIn("return null;", estimate_body)
+
     def test_gitignore_and_gitattributes_cover_public_cleanup(self) -> None:
         gitignore = self.read_text(".gitignore")
         for item in [

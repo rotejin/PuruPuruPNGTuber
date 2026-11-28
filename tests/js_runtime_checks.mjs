@@ -702,4 +702,45 @@ assert.ok(!loadable(longName, 1024));
 
 vm.runInNewContext(standaloneProgram, { assert });
 
+// 瞳の「自動でおまかせ」: 目を開けた画像と閉じた画像の違いから、左右の瞳の中心を推定する。
+const eyeEstimateProgram = `
+${extractConst("EYE_ESTIMATE_DOWN_SHIFT")}
+${extractConst("EYE_ESTIMATE_INWARD_SHIFT")}
+${extractFunction("function eyeCentersFromPixelDifference(")}
+
+const W = 200, H = 100;
+function canvasPixels(paint) {
+  const px = new Uint8ClampedArray(W * H * 4).fill(255);
+  paint((x0, y0, x1, y1, value) => {
+    for (let y = y0; y < y1; y += 1) for (let x = x0; x < x1; x += 1) {
+      const i = (y * W + x) * 4;
+      px[i] = value; px[i + 1] = value; px[i + 2] = value; px[i + 3] = 255;
+    }
+  });
+  return px;
+}
+// 開けた目: 黒い四角 2 つ。閉じた目: 四角の下の端に細い線だけ（その行は開けた目と同じ）。
+const open = canvasPixels((fill) => { fill(40, 40, 60, 60, 0); fill(140, 40, 160, 60, 0); });
+const closed = canvasPixels((fill) => { fill(40, 59, 60, 60, 0); fill(140, 59, 160, 60, 0); });
+const centers = eyeCentersFromPixelDifference(open, closed, W, H);
+assert.equal(centers.length, 2);
+assert.ok(centers[0].x < centers[1].x, "左の目が先");
+// 違いの中心（四角の 40〜59 行・40〜60 列の中心）から、目の間隔の 8% 下・4% 内側へ戻した位置。
+const distance = 100;
+assert.ok(Math.abs(centers[0].x - (50 + distance * EYE_ESTIMATE_INWARD_SHIFT)) < 0.01, JSON.stringify(centers));
+assert.ok(Math.abs(centers[1].x - (150 - distance * EYE_ESTIMATE_INWARD_SHIFT)) < 0.01, JSON.stringify(centers));
+assert.ok(Math.abs(centers[0].y - (49.5 + distance * EYE_ESTIMATE_DOWN_SHIFT)) < 0.01, JSON.stringify(centers));
+assert.ok(Math.abs(centers[1].y - centers[0].y) < 0.01);
+
+// 推定しない場面: 同じ画像・片目だけ・左右の高さが大きく違う・大きさが合わない。
+assert.equal(eyeCentersFromPixelDifference(open, open, W, H), null);
+const oneEye = canvasPixels((fill) => { fill(40, 40, 60, 60, 0); });
+assert.equal(eyeCentersFromPixelDifference(oneEye, canvasPixels(() => {}), W, H), null);
+const tilted = canvasPixels((fill) => { fill(40, 5, 60, 25, 0); fill(140, 70, 160, 90, 0); });
+assert.equal(eyeCentersFromPixelDifference(tilted, canvasPixels(() => {}), W, H), null);
+assert.equal(eyeCentersFromPixelDifference(open, closed.subarray(4), W, H), null);
+`;
+
+vm.runInNewContext(eyeEstimateProgram, { assert, Uint8ClampedArray, Float32Array, JSON, Math });
+
 
