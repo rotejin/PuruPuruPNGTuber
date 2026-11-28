@@ -811,7 +811,16 @@
   };
   let obsEventSource = null;
   let obsEventReconnectTimer = null;
-  let obsLastEventId = 0;
+  // 最後に受け取ったイベントの id（サーバーの起動ごとの印つき）。再接続の時に渡し、取りこぼした物を送り直してもらう。
+  let obsLastEventId = "";
+  // 読み込み済みのスナップショットの createdAt。再接続の時に送り直された同じ物は、画像を読み直さない。
+  let obsAppliedSnapshotCreatedAt = "";
+  // 起動の読み込み（既定のキャラ）が終わるまで、スナップショットの読み込みを待たせる。
+  // サーバーは接続の直後に最新を送り直すので、先に当てると、後から既定のキャラで上書きされてしまう。
+  let resolveObsSnapshotLoadsReady = null;
+  let obsSnapshotLoadChain = new Promise((resolve) => {
+    resolveObsSnapshotLoadsReady = resolve;
+  }).then(() => false);
   let animationSeconds = 0;
   let motionFrameId = 0;
   let headOffsetCacheFrame = -1;
@@ -6841,10 +6850,31 @@
     }, 1500);
   }
 
+  function rememberObsEventId(event) {
+    // 最大値ではなく、最後に受け取った id を覚える。サーバーを起動し直すと番号が 1 から始まるため。
+    const id = String(event?.lastEventId || "");
+    if (id) obsLastEventId = id;
+  }
+
+  // スナップショットの読み込みを 1 本ずつ順に行い、読み込み済みと同じ物（createdAt が同じ）は読み直さない。
+  // 再接続のたびにサーバーが最新を送り直すので、起動直後の読み込みと重なっても、画像の読み直しは 1 回で済む。
+  function requestObsSnapshotLoad(expectedCreatedAt = "", options = null) {
+    const onlyIfNothingApplied = Boolean(options?.onlyIfNothingApplied);
+    obsSnapshotLoadChain = obsSnapshotLoadChain
+      .catch(() => false)
+      .then(() => {
+        if (expectedCreatedAt && expectedCreatedAt === obsAppliedSnapshotCreatedAt) return true;
+        // 起動時の読み込み: 接続の直後に送り直されたイベントで当て済みなら、取り直さない。
+        if (onlyIfNothingApplied && obsAppliedSnapshotCreatedAt) return true;
+        return loadObsSnapshotIfAvailable();
+      });
+    return obsSnapshotLoadChain;
+  }
+
   function connectObsEventSource() {
     if (!OBS_MODE || obsEventSource) return;
     try {
-      const eventUrl = obsLastEventId > 0 ? `/api/obs/events?lastEventId=${encodeURIComponent(String(obsLastEventId))}` : "/api/obs/events";
+      const eventUrl = obsLastEventId ? `/api/obs/events?lastEventId=${encodeURIComponent(obsLastEventId)}` : "/api/obs/events";
       const es = new EventSource(eventUrl);
       obsEventSource = es;
       es.addEventListener("open", () => {
@@ -6852,7 +6882,7 @@
       });
       es.addEventListener("input", (event) => {
         try {
-          obsLastEventId = Math.max(obsLastEventId, Math.round(Number(event.lastEventId) || 0));
+          rememberObsEventId(event);
           const data = sanitizeImportedJsonValue(JSON.parse(event.data));
           obsExternalInput.targetX = clamp(Number(data.targetX) || 0, -3, 3);
           obsExternalInput.targetY = clamp(Number(data.targetY) || 0, -3, 3);
@@ -6866,12 +6896,18 @@
         }
       });
       es.addEventListener("snapshot", (event) => {
-        obsLastEventId = Math.max(obsLastEventId, Math.round(Number(event.lastEventId) || 0));
-        loadObsSnapshotIfAvailable();
+        rememberObsEventId(event);
+        let createdAt = "";
+        try {
+          createdAt = String(sanitizeImportedJsonValue(JSON.parse(event.data))?.createdAt || "");
+        } catch (error) {
+          console.warn("OBS snapshot event parse failed", error);
+        }
+        void requestObsSnapshotLoad(createdAt);
       });
       es.addEventListener("config", (event) => {
         try {
-          obsLastEventId = Math.max(obsLastEventId, Math.round(Number(event.lastEventId) || 0));
+          rememberObsEventId(event);
           applyObsPresetConfig(sanitizeImportedJsonValue(JSON.parse(event.data)), { announce: true });
         } catch (error) {
           console.warn("OBS config parse failed", error);
@@ -7068,7 +7104,11 @@
       // 画像の Data URL は、アイテムの上限まで受け付ける（アバター画像は loadImageFromDataUrl が 1 枚 12MB で確かめる）。
       // 一律の 5MB だと、編集画面が送れた大きめの画像（PNG で約 3.75MB 以上）を、ここで断っていた。
       const snapshot = sanitizeImportedJsonValue(await response.json(), 0, null, MAX_OBS_SNAPSHOT_DATA_URL_SIZE);
-      return await applyObsSnapshot(snapshot);
+      const createdAt = String(snapshot?.createdAt || "");
+      if (createdAt && createdAt === obsAppliedSnapshotCreatedAt) return true;
+      const applied = await applyObsSnapshot(snapshot);
+      if (applied) obsAppliedSnapshotCreatedAt = createdAt;
+      return applied;
     } catch (error) {
       console.warn("OBS snapshot load failed", error);
       setObsStatus("OBSスナップショットを読み込めなかったため、現在のキャラ設定で続行します。");
@@ -14504,9 +14544,11 @@
     .then(async () => {
       await new Promise((resolve) => requestAnimationFrame(resolve));
       if (!OBS_MODE) await initializeCharacterLibraryAfterAssetsReady();
-      return Promise.all([loadObsSnapshotIfAvailable(), loadObsConfigIfAvailable()]);
+      resolveObsSnapshotLoadsReady?.();
+      return Promise.all([requestObsSnapshotLoad("", { onlyIfNothingApplied: true }), loadObsConfigIfAvailable()]);
     })
     .catch((error) => {
+      resolveObsSnapshotLoadsReady?.();
       loadError = error instanceof Error ? error.message : String(error);
       setStatus("error");
       console.error("loadAssets failed", error);

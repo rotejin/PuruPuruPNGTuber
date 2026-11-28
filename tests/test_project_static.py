@@ -16,8 +16,10 @@ import subprocess
 import tempfile
 import threading
 import unittest
+from unittest import mock
 
-from scripts.run_local_server import BoundedThreadingHTTPServer, NoCacheHandler, OBS_SNAPSHOT_MAX_BYTES
+import scripts.run_local_server as local_server_module
+from scripts.run_local_server import BoundedThreadingHTTPServer, NoCacheHandler, ObsHub, OBS_SNAPSHOT_MAX_BYTES
 from scripts.verify_vendor_checksums import verify_checksum_file
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -27,6 +29,14 @@ DEMO_AVATAR_DIR = ROOT / "assets" / "demo-avatar"
 class QuietNoCacheHandler(NoCacheHandler):
     def log_message(self, format: str, *args) -> None:
         return
+
+
+class FakeClock:
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
 
 
 class ProjectStaticTests(unittest.TestCase):
@@ -763,10 +773,16 @@ class ProjectStaticTests(unittest.TestCase):
         self.assertEqual(stderr.getvalue(), "")
 
     def test_local_server_sse_runtime_normal_path(self) -> None:
+        # ほかの検査が残した OBS の状態に左右されないよう、新しい ObsHub で動かす。
+        hub = ObsHub()
+        patcher = mock.patch.object(local_server_module, "OBS_HUB", hub)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         server, thread = self.start_local_test_server()
         host, port = server.server_address
         stream = HTTPConnection(host, port, timeout=5)
         try:
+            # 前のサーバーの大きい番号で再接続しても、新しいイベントを受け取れる。
             stream.request("GET", "/api/obs/events?lastEventId=999999")
             response = stream.getresponse()
             self.assertEqual(response.status, 200)
@@ -797,11 +813,75 @@ class ProjectStaticTests(unittest.TestCase):
             event_text = "".join(lines)
             self.assertIn("event: input\n", event_text)
             self.assertIn('"text":"hello"', event_text)
+            # id にはサーバーの起動ごとの印が付く（再接続の時に、前のサーバーの番号と見分けるため）。
+            self.assertIn(f"id: {hub.boot_id}-1\n", event_text)
         finally:
             stream.close()
             server.shutdown()
             server.server_close()
             thread.join(timeout=5)
+
+    def test_obs_hub_keeps_latest_of_each_event_type(self) -> None:
+        # 毎秒 20〜30 回の input が、SSE で送る前の snapshot・config を上書きして消さないこと。
+        hub = ObsHub()
+        hub.set_snapshot({"createdAt": "s1", "version": 1, "avatarImages": {}})
+        hub.set_config({"preset": "high"})
+        for index in range(5):
+            hub.set_input({"angleX": index / 10})
+        seq, events = hub.wait_next(0, timeout=0.05)
+        self.assertEqual(seq, 7)
+        self.assertEqual([name for _, name, _ in events], ["snapshot", "config", "input"])
+        self.assertEqual(events[0][2], {"createdAt": "s1", "version": 1})
+        self.assertEqual(events[1][2], {"preset": "high"})
+        self.assertEqual(events[2][2], {"angleX": 0.4})
+        # 受け取った後は、それより新しい物だけ。
+        hub.set_input({"angleX": 0.9})
+        next_seq, next_events = hub.wait_next(seq, timeout=0.05)
+        self.assertEqual(next_seq, 8)
+        self.assertEqual([(name, payload) for _, name, payload in next_events], [("input", {"angleX": 0.9})])
+
+    def test_obs_hub_resends_latest_to_unknown_ids_but_not_stale_input(self) -> None:
+        clock = FakeClock()
+        hub = ObsHub(clock=clock)
+        hub.set_snapshot({"createdAt": "s1", "version": 1})
+        hub.set_input({"angleX": 0.5})
+        # 前のサーバーの id・古い形式の番号・id なしは、まだ何も受け取っていない扱い。
+        for unknown_id in ["not-this-boot-999", "999", "", None]:
+            self.assertEqual(hub.parse_event_id(unknown_id), 0)
+        self.assertEqual(hub.parse_event_id(hub.event_id(2)), 2)
+        _, fresh = hub.wait_next(0, timeout=0.05)
+        self.assertEqual([name for _, name, _ in fresh], ["snapshot", "input"])
+        # 古い入力（顔の向き）は送り直さない。送ると、OBS の画面が約 1.2 秒、前の向きで固まる。
+        clock.now += ObsHub.INPUT_RESEND_MAX_AGE_SECONDS + 1
+        seq, events = hub.wait_next(0, timeout=0.05)
+        self.assertEqual(seq, 2)
+        self.assertEqual([name for _, name, _ in events], ["snapshot"])
+
+    def test_obs_page_resyncs_without_reloading_the_same_snapshot(self) -> None:
+        app = self.read_text("app.js")
+        # 最後に受け取った id を、そのまま再接続に渡す（最大値だと、サーバーの再起動の後に番号が合わない）。
+        self.assertIn('let obsLastEventId = "";', app)
+        remember_body = self.js_function_body(app, "function rememberObsEventId(")
+        self.assertIn("if (id) obsLastEventId = id;", remember_body)
+        connect_body = self.js_function_body(app, "function connectObsEventSource(")
+        self.assertNotIn("Math.max(obsLastEventId", connect_body)
+        self.assertIn("void requestObsSnapshotLoad(createdAt);", connect_body)
+        # 同じ createdAt のスナップショットは、画像を読み直さない。
+        request_body = self.js_function_body(app, "function requestObsSnapshotLoad(")
+        self.assertIn("if (expectedCreatedAt && expectedCreatedAt === obsAppliedSnapshotCreatedAt) return true;", request_body)
+        load_body = self.js_function_body(app, "async function loadObsSnapshotIfAvailable(")
+        self.assertIn("if (createdAt && createdAt === obsAppliedSnapshotCreatedAt) return true;", load_body)
+        self.assertIn("if (applied) obsAppliedSnapshotCreatedAt = createdAt;", load_body)
+        # 起動の読み込み（既定のキャラ）が終わってから、スナップショットを当てる。
+        startup_load = 'return Promise.all([requestObsSnapshotLoad("", { onlyIfNothingApplied: true }), loadObsConfigIfAvailable()]);'
+        self.assertLess(app.index("resolveObsSnapshotLoadsReady?.();"), app.index(startup_load))
+        self.assertIn("if (onlyIfNothingApplied && obsAppliedSnapshotCreatedAt) return true;", request_body)
+
+    def test_obs_hub_timeout_sends_no_event(self) -> None:
+        # 以前は、サーバーの再起動の後に大きい番号で再接続して 10 秒何も無いと、空の input を返していた。
+        hub = ObsHub()
+        self.assertEqual(hub.wait_next(hub.parse_event_id("not-this-boot-99"), timeout=0.05), (0, []))
+        self.assertEqual(hub.wait_next(99, timeout=0.05), (0, []))
 
     def test_vendor_checksum_parser_handles_binary_marker_and_escape(self) -> None:
         with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
@@ -861,7 +941,7 @@ class ProjectStaticTests(unittest.TestCase):
             "validatePngDataUrl(src, name, MAX_OBS_SNAPSHOT_AVATAR_IMAGE_DATA_URL_SIZE)",
             "assetUrl.origin !== window.location.origin",
             "validateAvatarImageSize(pngU8Dimensions(dataUrlToU8(normalized), name), name)",
-            "return await applyObsSnapshot(snapshot)",
+            "const applied = await applyObsSnapshot(snapshot)",
             "const requiredKeys = Object.keys(AVATAR_PACKAGE_ASSETS)",
             "Promise.allSettled(requiredKeys.map",
             "const MAX_CHARACTER_PROFILES = 12",
