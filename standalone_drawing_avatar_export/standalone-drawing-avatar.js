@@ -11,7 +11,9 @@
   const ONION = 0.35;
   const TOL = 12;
   const MAX_PNG_FILE_SIZE = 3 * 1024 * 1024;
-  const MAX_PROJECT_FILE_SIZE = 16 * 1024 * 1024;
+  // 保存の前にも同じ上限で確かめる（保存できたのに読めないファイルを作らない）。
+  // 以前は保存の側に検査が無く、16MB を超えるプロジェクトも保存できていたので、読み込みの上限を広げて開けるようにした。
+  const MAX_PROJECT_FILE_SIZE = 64 * 1024 * 1024;
   const MAX_PROJECT_DATA_URL_SIZE = 32 * 1024 * 1024;
   const MAX_IMAGE_EDGE = 4096;
   const MAX_IMAGE_PIXELS = 16 * 1024 * 1024;
@@ -35,6 +37,10 @@
     ["backHair", "後ろ髪"],
   ];
   const MAX_PROJECT_LAYERS = FIXED.length + MAX_ITEMS;
+  // 取り込みは 1 レイヤー 16 枚まで。読み込みは、取り込みに枚数の確認が無かった頃に保存したファイル
+  // （1 レイヤーに 17 枚以上）も開けるよう 1 レイヤー 64 枚まで受け付け、全体の枚数は従来と同じ上限に抑える。
+  const MAX_LOADABLE_IMAGES_PER_LAYER = 64;
+  const MAX_LOADABLE_IMAGES_TOTAL = MAX_PROJECT_LAYERS * MAX_IMPORTED_IMAGES_PER_LAYER;
   const EYE_KEYS = ["eyesOpen", "eyesClosed"];
   const MOUTH_KEYS = ["mouthClosed", "mouthHalf", "mouthOpen"];
   const LAYER_GROUPS = [
@@ -861,11 +867,17 @@
     assertImageSize(im, file.name || "PNG画像");
     return { el: im, src, name: file.name || "読み込みPNG", x: 0, y: 0, scale: initialScale(im) };
   }
+  function importedImageLimitMessage(currentCount, addCount) {
+    if (currentCount + addCount <= MAX_IMPORTED_IMAGES_PER_LAYER) return "";
+    return `1レイヤーに読み込めるPNGは${MAX_IMPORTED_IMAGES_PER_LAYER}枚までです（このレイヤーは${currentCount}枚、選んだのは${addCount}枚）。`;
+  }
   async function importPng(files) {
     const l = active();
     const fileList = Array.from(files || []).filter(Boolean);
     if (!l || !fileList.length) return;
     try {
+      const limitMessage = importedImageLimitMessage(ensureImportedList(l).length, fileList.length);
+      if (limitMessage) { say(limitMessage); return; }
       const loaded = [];
       for (const file of fileList) loaded.push(await loadPng(file));
       pushUndo(l);
@@ -927,9 +939,26 @@
       })),
     };
   }
+  function rawImportedImages(savedLayer) {
+    return Array.isArray(savedLayer?.importedImages) ? savedLayer.importedImages : (savedLayer?.imported?.src ? [savedLayer.imported] : []);
+  }
+  // 読み込みと保存の両方で使う。保存の前に同じ決まりで確かめ、読めないファイルを書き出さない。
+  function projectImageLimitError(project) {
+    const layers = Array.isArray(project?.layers) ? project.layers : [];
+    if (layers.length > MAX_PROJECT_LAYERS) return `プロジェクトのレイヤー数が多すぎます。最大${MAX_PROJECT_LAYERS}レイヤーまでです。`;
+    let total = 0;
+    for (const savedLayer of layers) {
+      const count = rawImportedImages(savedLayer).length;
+      if (count > MAX_LOADABLE_IMAGES_PER_LAYER) return `1レイヤー内の読み込みPNGが多すぎます。最大${MAX_LOADABLE_IMAGES_PER_LAYER}枚までです。`;
+      total += count;
+    }
+    if (total > MAX_LOADABLE_IMAGES_TOTAL) return `読み込みPNGが多すぎます。全体で最大${MAX_LOADABLE_IMAGES_TOTAL}枚までです。`;
+    return "";
+  }
   async function restore(project) {
     if (!project || project.format !== "standalone-drawing-avatar-project" || !Array.isArray(project.layers)) throw new Error("プロジェクトJSON形式が違います。");
-    if (project.layers.length > MAX_PROJECT_LAYERS) throw new Error(`プロジェクトのレイヤー数が多すぎます。最大${MAX_PROJECT_LAYERS}レイヤーまでです。`);
+    const limitError = projectImageLimitError(project);
+    if (limitError) throw new Error(limitError);
     const restored = [];
     for (const s of project.layers) {
       const def = s.kind === "fixed" ? FIXED.find(([key]) => key === s.key) : null;
@@ -941,8 +970,7 @@
         assertImageSize(im, l.label);
         l.ctx.drawImage(im, 0, 0, W, H);
       }
-      const rawImages = Array.isArray(s.importedImages) ? s.importedImages : (s.imported?.src ? [s.imported] : []);
-      if (rawImages.length > MAX_IMPORTED_IMAGES_PER_LAYER) throw new Error(`1レイヤー内の読み込みPNGが多すぎます。最大${MAX_IMPORTED_IMAGES_PER_LAYER}枚までです。`);
+      const rawImages = rawImportedImages(s);
       const usedImageIds = new Set();
       let nextImportedId = 1;
       for (const raw of rawImages) {
@@ -981,8 +1009,32 @@
     revokeOutputObjectUrls();
     ui.outputs.textContent = ""; say("プロジェクトを読み込みました。"); update();
   }
+  function formatMegabytes(bytes) {
+    return (bytes / (1024 * 1024)).toFixed(1);
+  }
+  // 書き出す前に、読み込みと同じ決まり（枚数・文字列の長さ・要素数・ファイルの大きさ）で確かめる。
+  // 通らない時は書き出さず、未保存のまま（閉じる時の確認も残す）にする。
+  function projectSaveError(project, byteSize) {
+    const limitError = projectImageLimitError(project);
+    if (limitError) return limitError;
+    try {
+      sanitizeProjectJson(project);
+    } catch (e) {
+      return e instanceof Error ? e.message : "プロジェクトJSONを確かめられませんでした。";
+    }
+    if (byteSize > MAX_PROJECT_FILE_SIZE) {
+      return `プロジェクトJSONが大きすぎます（${formatMegabytes(byteSize)}MB。上限は${formatMegabytes(MAX_PROJECT_FILE_SIZE)}MB）。読み込みPNGを減らしてください。`;
+    }
+    return "";
+  }
   function saveProject() {
-    const blob = new Blob([JSON.stringify(serialize(), null, 2)], { type: "application/json" });
+    const project = serialize();
+    const blob = new Blob([JSON.stringify(project, null, 2)], { type: "application/json" });
+    const saveError = projectSaveError(project, blob.size);
+    if (saveError) {
+      say(`保存できませんでした。${saveError}`);
+      return;
+    }
     const url = URL.createObjectURL(blob); download(url, `drawing-avatar-project-${new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19)}.json`);
     projectObjectUrls.push(url);
     requestAnimationFrame(() => revokeProjectObjectUrl(url));
@@ -995,7 +1047,12 @@
     counter.nodes += 1;
     if (counter.nodes > MAX_PROJECT_NODE_COUNT) throw new Error("プロジェクトJSONの要素数が多すぎます。");
     if (depth > MAX_PROJECT_JSON_DEPTH) throw new Error("プロジェクトJSONの階層が深すぎます。");
-    if (typeof value === "string" && value.length > MAX_PROJECT_STRING_LENGTH) {
+    // PNG の Data URL（描いたレイヤーと読み込んだ PNG）は、本体の sanitizeImportedJsonValue と同じく別の上限にする。
+    // 3MB 近い PNG は Data URL にすると 4,194,304 文字を少し超えるため、一律の上限では保存した物が読めなかった。
+    const maxStringLength = (typeof value === "string" && value.startsWith(PNG_DATA_URL_PREFIX))
+      ? MAX_PROJECT_DATA_URL_SIZE
+      : MAX_PROJECT_STRING_LENGTH;
+    if (typeof value === "string" && value.length > maxStringLength) {
       throw new Error("プロジェクトJSON内の文字列が大きすぎます。");
     }
     if (Array.isArray(value)) {
@@ -1018,7 +1075,7 @@
   async function loadProject(file) {
     if (!file) return;
     try {
-      if (file.size > MAX_PROJECT_FILE_SIZE) throw new Error("プロジェクトJSONが大きすぎます。");
+      if (file.size > MAX_PROJECT_FILE_SIZE) throw new Error(`プロジェクトJSONが大きすぎます（${formatMegabytes(file.size)}MB。上限は${formatMegabytes(MAX_PROJECT_FILE_SIZE)}MB）。`);
       await restore(sanitizeProjectJson(JSON.parse(await file.text())));
       dirty = false;
     }
