@@ -110,6 +110,14 @@ class ObsHub:
                 },
             )
 
+    def snapshot_response(self) -> dict:
+        """GET /api/obs/snapshot の中身。スナップショットの番号（イベントの id と同じ）を obsRevision に添える。"""
+        with self._condition:
+            if not self.latest_snapshot or "snapshot" not in self._latest_events:
+                return {}
+            seq = self._latest_events["snapshot"][0]
+            return {**self.latest_snapshot, "obsRevision": self.event_id(seq)}
+
     def set_config(self, payload: dict) -> None:
         preset = str(payload.get("preset") or "light")
         if preset not in {"light", "standard", "high"}:
@@ -347,7 +355,7 @@ class NoCacheHandler(SimpleHTTPRequestHandler):
             self.send_json(403, {"ok": False})
             return
         if request_path == "/api/obs/snapshot":
-            self.send_json(200, OBS_HUB.latest_snapshot or {})
+            self.send_json(200, OBS_HUB.snapshot_response())
             return
         if request_path == "/api/obs/config":
             self.send_json(200, OBS_HUB.latest_config)

@@ -813,8 +813,9 @@
   let obsEventReconnectTimer = null;
   // 最後に受け取ったイベントの id（サーバーの起動ごとの印つき）。再接続の時に渡し、取りこぼした物を送り直してもらう。
   let obsLastEventId = "";
-  // 読み込み済みのスナップショットの createdAt。再接続の時に送り直された同じ物は、画像を読み直さない。
-  let obsAppliedSnapshotCreatedAt = "";
+  // 読み込み済みのスナップショットの番号（サーバーが付ける。SSE のイベントの id と同じ、起動の印つきの番号）。
+  // 再接続の時に送り直された同じ物は、画像を読み直さない。createdAt（ミリ秒まで）では、同じミリ秒の 2 つを見分けられない。
+  let obsAppliedSnapshotRevision = "";
   // OBS の画面の状態（スナップショットとプリセット）は、SSE のイベントだけで決め、届いた順に 1 つずつ当てる。
   // サーバーは、つながった直後に最新の snapshot・config を番号の順に送り直すので、起動時に別に取りには行かない
   // （イベントと関係なく最新を取ってきて当てると、間に届いたプリセットとの順番が崩れる）。
@@ -6850,12 +6851,12 @@
     return obsApplyChain;
   }
 
-  // スナップショットのイベントの番で読み込む。読み込み済みと同じ物（createdAt が同じ）は読み直さない
+  // スナップショットのイベントの番で読み込む。読み込み済みと同じ物（番号が同じ）は読み直さない
   // （再接続のたびにサーバーが最新を送り直すため）。
-  function requestObsSnapshotLoad(expectedCreatedAt = "") {
+  function requestObsSnapshotLoad(expectedRevision = "") {
     return enqueueObsApply(() => {
-      if (expectedCreatedAt && expectedCreatedAt === obsAppliedSnapshotCreatedAt) return true;
-      return loadObsSnapshotIfAvailable(expectedCreatedAt);
+      if (expectedRevision && expectedRevision === obsAppliedSnapshotRevision) return true;
+      return loadObsSnapshotIfAvailable(expectedRevision);
     });
   }
 
@@ -6885,13 +6886,8 @@
       });
       es.addEventListener("snapshot", (event) => {
         rememberObsEventId(event);
-        let createdAt = "";
-        try {
-          createdAt = String(sanitizeImportedJsonValue(JSON.parse(event.data))?.createdAt || "");
-        } catch (error) {
-          console.warn("OBS snapshot event parse failed", error);
-        }
-        void requestObsSnapshotLoad(createdAt);
+        // スナップショットのイベントの id が、そのスナップショットの番号（サーバーの応答の obsRevision と同じ）。
+        void requestObsSnapshotLoad(String(event.lastEventId || ""));
       });
       es.addEventListener("config", (event) => {
         try {
@@ -7086,7 +7082,7 @@
     return true;
   }
 
-  async function loadObsSnapshotIfAvailable(expectedCreatedAt = "") {
+  async function loadObsSnapshotIfAvailable(expectedRevision = "") {
     if (!OBS_MODE) return false;
     try {
       const response = await fetch("/api/obs/snapshot", { cache: "no-store" });
@@ -7094,13 +7090,13 @@
       // 画像の Data URL は、アイテムの上限まで受け付ける（アバター画像は loadImageFromDataUrl が 1 枚 12MB で確かめる）。
       // 一律の 5MB だと、編集画面が送れた大きめの画像（PNG で約 3.75MB 以上）を、ここで断っていた。
       const snapshot = sanitizeImportedJsonValue(await response.json(), 0, null, MAX_OBS_SNAPSHOT_DATA_URL_SIZE);
-      const createdAt = String(snapshot?.createdAt || "");
+      const revision = String(snapshot?.obsRevision || "");
       // イベントで待っていた物より新しいスナップショットが届いた時は、ここでは当てない。その新しい物は、
       // 自分のイベントの番（間に届いたプリセットの後）で当たる。先に当てると、間のプリセットが上書きしてしまう。
-      if (expectedCreatedAt && createdAt !== expectedCreatedAt) return false;
-      if (createdAt && createdAt === obsAppliedSnapshotCreatedAt) return true;
+      if (expectedRevision && revision !== expectedRevision) return false;
+      if (revision && revision === obsAppliedSnapshotRevision) return true;
       const applied = await applyObsSnapshot(snapshot);
-      if (applied) obsAppliedSnapshotCreatedAt = createdAt;
+      if (applied) obsAppliedSnapshotRevision = revision;
       return applied;
     } catch (error) {
       console.warn("OBS snapshot load failed", error);

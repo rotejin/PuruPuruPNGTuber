@@ -865,16 +865,16 @@ class ProjectStaticTests(unittest.TestCase):
         self.assertIn("if (id) obsLastEventId = id;", remember_body)
         connect_body = self.js_function_body(app, "function connectObsEventSource(")
         self.assertNotIn("Math.max(obsLastEventId", connect_body)
-        self.assertIn("void requestObsSnapshotLoad(createdAt);", connect_body)
-        # 同じ createdAt のスナップショットは、画像を読み直さない。
+        self.assertIn('void requestObsSnapshotLoad(String(event.lastEventId || ""));', connect_body)
+        # 同じ番号（サーバーが付ける）のスナップショットは、画像を読み直さない。
         request_body = self.js_function_body(app, "function requestObsSnapshotLoad(")
-        self.assertIn("if (expectedCreatedAt && expectedCreatedAt === obsAppliedSnapshotCreatedAt) return true;", request_body)
+        self.assertIn("if (expectedRevision && expectedRevision === obsAppliedSnapshotRevision) return true;", request_body)
         load_body = self.js_function_body(app, "async function loadObsSnapshotIfAvailable(")
-        self.assertIn("if (createdAt && createdAt === obsAppliedSnapshotCreatedAt) return true;", load_body)
-        self.assertIn("if (applied) obsAppliedSnapshotCreatedAt = createdAt;", load_body)
+        self.assertIn("if (revision && revision === obsAppliedSnapshotRevision) return true;", load_body)
+        self.assertIn("if (applied) obsAppliedSnapshotRevision = revision;", load_body)
         # 待っていた物より新しいスナップショットは、自分のイベントの番で当てる（間のプリセットの後）。
-        self.assertIn("if (expectedCreatedAt && createdAt !== expectedCreatedAt) return false;", load_body)
-        self.assertIn("return loadObsSnapshotIfAvailable(expectedCreatedAt);", request_body)
+        self.assertIn("if (expectedRevision && revision !== expectedRevision) return false;", load_body)
+        self.assertIn("return loadObsSnapshotIfAvailable(expectedRevision);", request_body)
         self.assertIn("return enqueueObsApply(() => {", request_body)
         # SSE の config も同じ列に並べ、読み込み中のスナップショットの後に当てる（古いスナップショットが新しいプリセットを上書きしない）。
         self.assertIn("void enqueueObsApply(() => applyObsPresetConfig(config, { announce: true }));", connect_body)
@@ -886,6 +886,23 @@ class ProjectStaticTests(unittest.TestCase):
         startup_body = startup_body[: startup_body.index("  connectObsEventSource();")]
         self.assertIn("resolveObsSnapshotLoadsReady?.();", startup_body)
         self.assertNotIn("requestObsSnapshotLoad", startup_body)
+
+    def test_obs_snapshot_response_carries_a_unique_revision(self) -> None:
+        # スナップショットの番号（イベントの id と同じ）を応答に添える。同じミリ秒の 2 つ（createdAt が同じ）も見分けられる。
+        hub = ObsHub()
+        self.assertEqual(hub.snapshot_response(), {})
+        hub.set_snapshot({"createdAt": "same-ms", "version": 1, "avatarImages": {}})
+        first = hub.snapshot_response()
+        self.assertEqual(first["obsRevision"], hub.event_id(1))
+        self.assertEqual(first["createdAt"], "same-ms")
+        self.assertNotIn("obsRevision", hub.latest_snapshot)
+        hub.set_input({"angleX": 0.1})
+        hub.set_snapshot({"createdAt": "same-ms", "version": 1, "avatarImages": {}})
+        second = hub.snapshot_response()
+        self.assertEqual(second["obsRevision"], hub.event_id(3))
+        _, events = hub.wait_next(0, timeout=0.05)
+        snapshot_event = [event for event in events if event[1] == "snapshot"][0]
+        self.assertEqual(hub.event_id(snapshot_event[0]), second["obsRevision"])
 
     def test_obs_hub_timeout_sends_no_event(self) -> None:
         # 以前は、サーバーの再起動の後に大きい番号で再接続して 10 秒何も無いと、空の input を返していた。

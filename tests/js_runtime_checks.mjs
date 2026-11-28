@@ -749,7 +749,7 @@ vm.runInNewContext(eyeEstimateProgram, { assert, Uint8ClampedArray, Float32Array
 // サーバーの応答とスナップショットを当てる所は、小さな物に差し替える。
 const obsQueueProgram = `
 let OBS_MODE = true;
-let obsAppliedSnapshotCreatedAt = "";
+let obsAppliedSnapshotRevision = "";
 const MAX_OBS_SNAPSHOT_DATA_URL_SIZE = 1e9;
 let openGate = null;
 let obsApplyChain = new Promise((resolve) => { openGate = resolve; }).then(() => false);
@@ -760,13 +760,13 @@ async function fetch() { const body = serverSnapshot; return { ok: true, json: a
 function sanitizeImportedJsonValue(value) { return value; }
 async function applyObsSnapshot(snapshot) {
   await new Promise((resolve) => setTimeout(resolve, 5));
-  applied.push(snapshot.createdAt);
+  applied.push(snapshot.obsRevision);
   preset = snapshot.preset;
   return true;
 }
 function applyObsPresetConfig(config) { preset = config.preset; }
 function setObsStatus() {}
-function snapshotEvent(createdAt) { return requestObsSnapshotLoad(createdAt); }
+function snapshotEvent(revision) { return requestObsSnapshotLoad(revision); }
 function configEvent(value) { return enqueueObsApply(() => applyObsPresetConfig({ preset: value })); }
 ${extractFunction("function enqueueObsApply(")}
 ${extractFunction("function requestObsSnapshotLoad(")}
@@ -775,10 +775,10 @@ ${extractFunction("async function loadObsSnapshotIfAvailable(")}
 (async () => {
   // 1. 起動中に「スナップショット A → 新しいプリセット c → さらに新しいスナップショット B」が届く。
   //    A の番でサーバーの最新（B）を先に当てると、その後の c が B のプリセットを上書きしていた。
-  serverSnapshot = { type: "purupuru-obs-snapshot", createdAt: "A", preset: "a" };
+  serverSnapshot = { type: "purupuru-obs-snapshot", obsRevision: "A", preset: "a" };
   snapshotEvent("A");
   configEvent("c");
-  serverSnapshot = { type: "purupuru-obs-snapshot", createdAt: "B", preset: "b" };
+  serverSnapshot = { type: "purupuru-obs-snapshot", obsRevision: "B", preset: "b" };
   snapshotEvent("B");
   openGate();
   await obsApplyChain;
@@ -790,19 +790,19 @@ ${extractFunction("async function loadObsSnapshotIfAvailable(")}
   configEvent("d");
   await obsApplyChain;
   assert.equal(preset, "d");
-  assert.deepEqual(applied, ["B"], "同じ createdAt は読み直さない");
+  assert.deepEqual(applied, ["B"], "同じ番号は読み直さない");
 
   // 3. 新しいスナップショットは当てる。
-  serverSnapshot = { type: "purupuru-obs-snapshot", createdAt: "E", preset: "e" };
+  serverSnapshot = { type: "purupuru-obs-snapshot", obsRevision: "E", preset: "e" };
   snapshotEvent("E");
   await obsApplyChain;
   assert.equal(preset, "e");
   assert.deepEqual(applied, ["B", "E"]);
 
   // 4. 起動時は別に取りに行かない。つながった直後に送り直されたイベントだけを、届いた順に当てる。
-  obsAppliedSnapshotCreatedAt = "";
+  obsAppliedSnapshotRevision = "";
   applied.length = 0;
-  serverSnapshot = { type: "purupuru-obs-snapshot", createdAt: "G", preset: "g" };
+  serverSnapshot = { type: "purupuru-obs-snapshot", obsRevision: "G", preset: "g" };
   configEvent("f");
   snapshotEvent("G");
   configEvent("h");
@@ -812,18 +812,29 @@ ${extractFunction("async function loadObsSnapshotIfAvailable(")}
 
   // 5. スナップショットを当てている間（画像の読み込み中）に「プリセット i → さらに新しいスナップショット J」が届いても、
   //    届いた順に当たり、最後は J になる。
-  obsAppliedSnapshotCreatedAt = "";
+  obsAppliedSnapshotRevision = "";
   applied.length = 0;
-  serverSnapshot = { type: "purupuru-obs-snapshot", createdAt: "K", preset: "k" };
+  serverSnapshot = { type: "purupuru-obs-snapshot", obsRevision: "K", preset: "k" };
   snapshotEvent("K");
   await new Promise((resolve) => setTimeout(resolve, 1));
   configEvent("i");
-  serverSnapshot = { type: "purupuru-obs-snapshot", createdAt: "J", preset: "j" };
+  serverSnapshot = { type: "purupuru-obs-snapshot", obsRevision: "J", preset: "j" };
   snapshotEvent("J");
   await new Promise((resolve) => setTimeout(resolve, 20));
   await obsApplyChain;
   assert.equal(preset, "j");
   assert.deepEqual(applied, ["K", "J"]);
+
+  // 6. 同じミリ秒に作られた（createdAt が同じ）別々のスナップショットも、番号で見分けて両方当てる。
+  applied.length = 0;
+  serverSnapshot = { type: "purupuru-obs-snapshot", obsRevision: "L1", createdAt: "same-ms", preset: "l1" };
+  snapshotEvent("L1");
+  await obsApplyChain;
+  serverSnapshot = { type: "purupuru-obs-snapshot", obsRevision: "L2", createdAt: "same-ms", preset: "l2" };
+  snapshotEvent("L2");
+  await obsApplyChain;
+  assert.equal(preset, "l2");
+  assert.deepEqual(applied, ["L1", "L2"]);
 })();
 `;
 
