@@ -149,6 +149,8 @@ const definitions = [
   extractConst("MAX_ITEM_LAYER_COUNT"),
   extractConst("PNG_DATA_URL_PREFIX"),
   extractConst("PNG_BASE64_SIGNATURE"),
+  extractConst("MAX_OBS_SNAPSHOT_ITEM_IMAGE_DATA_URL_SIZE"),
+  extractConst("MAX_OBS_SNAPSHOT_DATA_URL_SIZE"),
   extractConst("MAX_PURUPURU_PACKAGE_SIZE"),
   extractConst("MAX_PURUPURU_UNZIPPED_SIZE"),
   extractConst("MAX_PURUPURU_ENTRY_COUNT"),
@@ -405,14 +407,20 @@ for (const byteLength of [24, 25, 26, 27, 1000, MAX_ITEM_IMAGE_FILE_SIZE - 1, MA
 assert.equal(trimmedItemFitsImportLimit(u8ToPngDataUrl(pngOfSize(MAX_ITEM_IMAGE_FILE_SIZE))), true);
 assert.equal(trimmedItemFitsImportLimit(u8ToPngDataUrl(pngOfSize(MAX_ITEM_IMAGE_FILE_SIZE + 1))), false);
 
-// OBS のスナップショット: 画像は 1 枚 12MB（Data URL）まで受け付け、編集画面は送る前に同じ決まりで確かめる。
+// OBS のスナップショット: アバター画像は 1 枚 12MB（Data URL）まで、アイテムはパッケージから読める大きさ（12MB の PNG）まで
+// 受け付け、編集画面は送る前に同じ決まりで確かめる。
 const largeAvatarUrl = PNG_DATA_URL_PREFIX + PNG_BASE64_SIGNATURE + "A".repeat(MAX_JSON_DATA_URL_STRING_LENGTH);
 expectThrow(() => sanitizeImportedJsonValue({ avatarImages: { a: largeAvatarUrl } }), /文字列が大きすぎ/);
-sanitizeImportedJsonValue({ avatarImages: { a: largeAvatarUrl } }, 0, null, MAX_OBS_SNAPSHOT_AVATAR_IMAGE_DATA_URL_SIZE);
+sanitizeImportedJsonValue({ avatarImages: { a: largeAvatarUrl } }, 0, null, MAX_OBS_SNAPSHOT_DATA_URL_SIZE);
 assertObsSnapshotLoadable({ type: "purupuru-obs-snapshot", avatarImages: { a: largeAvatarUrl } });
 const tooLargeAvatarUrl = PNG_DATA_URL_PREFIX + PNG_BASE64_SIGNATURE + "A".repeat(MAX_OBS_SNAPSHOT_AVATAR_IMAGE_DATA_URL_SIZE);
-expectThrow(() => assertObsSnapshotLoadable({ avatarImages: { a: tooLargeAvatarUrl } }), /OBS側で読み込めないため/);
-expectThrow(() => assertObsSnapshotLoadable({ settings: { itemLayers: [{ src: tooLargeAvatarUrl }] } }), /OBS側で読み込めないため/);
+expectThrow(() => assertObsSnapshotLoadable({ avatarImages: { a: tooLargeAvatarUrl } }), /アバター画像 a が大きすぎます/);
+// 9MB を越えるアイテム（Data URL で 12MB 超）も、アイテムの上限までは送れる。
+assert.equal(MAX_OBS_SNAPSHOT_ITEM_IMAGE_DATA_URL_SIZE, PNG_DATA_URL_PREFIX.length + Math.ceil(MAX_PACKAGE_ITEM_IMAGE_FILE_SIZE / 3) * 4);
+assertObsSnapshotLoadable({ settings: { itemLayers: [{ name: "big.png", src: tooLargeAvatarUrl }] } });
+sanitizeImportedJsonValue({ settings: { itemLayers: [{ src: tooLargeAvatarUrl }] } }, 0, null, MAX_OBS_SNAPSHOT_DATA_URL_SIZE);
+const tooLargeItemUrl = PNG_DATA_URL_PREFIX + PNG_BASE64_SIGNATURE + "A".repeat(MAX_OBS_SNAPSHOT_ITEM_IMAGE_DATA_URL_SIZE);
+expectThrow(() => assertObsSnapshotLoadable({ settings: { itemLayers: [{ name: "huge.png", src: tooLargeItemUrl }] } }), /OBS側で読み込めないため/);
 
 await expectReject(() => parsePuruPuruPackageBlob(minimalPackageBlob({ omitManifest: true })), /manifest/);
 await expectReject(() => parsePuruPuruPackageBlob(minimalPackageBlob({ omitSettings: true })), /settings/);

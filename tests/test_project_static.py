@@ -1036,7 +1036,7 @@ class ProjectStaticTests(unittest.TestCase):
         # OBS 側は 1 枚 12MB まで受け付け、編集画面は送る前に同じ決まりで確かめる。
         load_body = self.js_function_body(app, "async function loadObsSnapshotIfAvailable(")
         self.assertIn(
-            "sanitizeImportedJsonValue(await response.json(), 0, null, MAX_OBS_SNAPSHOT_AVATAR_IMAGE_DATA_URL_SIZE)",
+            "sanitizeImportedJsonValue(await response.json(), 0, null, MAX_OBS_SNAPSHOT_DATA_URL_SIZE)",
             load_body,
         )
         push_body = self.js_function_body(app, "async function pushObsSnapshot(")

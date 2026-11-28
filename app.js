@@ -252,6 +252,10 @@
   const HAIR_TINT_CACHE_LIMIT = 8;
   const PNG_DATA_URL_PREFIX = "data:image/png;base64,";
   const PNG_BASE64_SIGNATURE = "iVBORw0KGgo";
+  // OBS のスナップショットの中のアイテム（Data URL）は、パッケージから読めるアイテム（12MB）をそのまま送れる大きさまで。
+  // アバター画像は今まで通り 1 枚 12MB（Data URL）まで。全体は MAX_OBS_SNAPSHOT_JSON_BYTES（24MB）まで。
+  const MAX_OBS_SNAPSHOT_ITEM_IMAGE_DATA_URL_SIZE = PNG_DATA_URL_PREFIX.length + Math.ceil(MAX_PACKAGE_ITEM_IMAGE_FILE_SIZE / 3) * 4;
+  const MAX_OBS_SNAPSHOT_DATA_URL_SIZE = Math.max(MAX_OBS_SNAPSHOT_AVATAR_IMAGE_DATA_URL_SIZE, MAX_OBS_SNAPSHOT_ITEM_IMAGE_DATA_URL_SIZE);
   const ITEM_LAYER_SLOTS = {
     stageBack: { label: "背景固定", anchor: "stage" },
     characterBack: { label: "キャラ背面", anchor: "character" },
@@ -6928,12 +6932,21 @@
   // OBS 側（loadObsSnapshotIfAvailable）と同じ決まりで、送る前に確かめる。
   // 通らない物を送ると、編集画面では「反映しました」と出るのに、OBS には出ない。
   function assertObsSnapshotLoadable(snapshot) {
+    const avatarMbText = Math.floor(MAX_OBS_SNAPSHOT_AVATAR_IMAGE_DATA_URL_SIZE / (1024 * 1024));
+    const itemMbText = Math.floor(MAX_OBS_SNAPSHOT_ITEM_IMAGE_DATA_URL_SIZE / (1024 * 1024));
+    const refuse = (reason) => {
+      throw new Error(`OBS側で読み込めないため、送りませんでした（${reason}）。Data URL で、アバター画像は1枚あたり約${avatarMbText}MB・PNGアイテムは約${itemMbText}MBまでです。大きな画像を小さくしてから再実行してください。`);
+    };
     try {
-      sanitizeImportedJsonValue(snapshot, 0, null, MAX_OBS_SNAPSHOT_AVATAR_IMAGE_DATA_URL_SIZE);
+      sanitizeImportedJsonValue(snapshot, 0, null, MAX_OBS_SNAPSHOT_DATA_URL_SIZE);
     } catch (error) {
-      const reason = (error instanceof Error ? error.message : String(error)).replace(/。$/, "");
-      const maxMbText = Math.floor(MAX_OBS_SNAPSHOT_AVATAR_IMAGE_DATA_URL_SIZE / (1024 * 1024));
-      throw new Error(`OBS側で読み込めないため、送りませんでした（${reason}）。画像は1枚あたり約${maxMbText}MB（Data URL）までです。大きな画像を小さくしてから再実行してください。`);
+      refuse((error instanceof Error ? error.message : String(error)).replace(/。$/, ""));
+    }
+    for (const [key, src] of Object.entries(snapshot?.avatarImages || {})) {
+      if (String(src || "").length > MAX_OBS_SNAPSHOT_AVATAR_IMAGE_DATA_URL_SIZE) refuse(`アバター画像 ${key} が大きすぎます`);
+    }
+    for (const layer of snapshot?.settings?.itemLayers || []) {
+      if (String(layer?.src || "").length > MAX_OBS_SNAPSHOT_ITEM_IMAGE_DATA_URL_SIZE) refuse(`PNGアイテム ${layer?.name || ""} が大きすぎます`);
     }
   }
 
@@ -7038,9 +7051,9 @@
     try {
       const response = await fetch("/api/obs/snapshot", { cache: "no-store" });
       if (!response.ok) return false;
-      // アバター画像は 1 枚 12MB まで（loadImageFromDataUrl と同じ）。一律の 5MB だと、編集画面が送れた
-      // 大きめの画像（PNG で約 3.75MB 以上）を、ここで断っていた。
-      const snapshot = sanitizeImportedJsonValue(await response.json(), 0, null, MAX_OBS_SNAPSHOT_AVATAR_IMAGE_DATA_URL_SIZE);
+      // 画像の Data URL は、アイテムの上限まで受け付ける（アバター画像は loadImageFromDataUrl が 1 枚 12MB で確かめる）。
+      // 一律の 5MB だと、編集画面が送れた大きめの画像（PNG で約 3.75MB 以上）を、ここで断っていた。
+      const snapshot = sanitizeImportedJsonValue(await response.json(), 0, null, MAX_OBS_SNAPSHOT_DATA_URL_SIZE);
       return await applyObsSnapshot(snapshot);
     } catch (error) {
       console.warn("OBS snapshot load failed", error);
