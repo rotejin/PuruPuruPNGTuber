@@ -181,6 +181,7 @@ const definitions = [
   extractFunction("function validatePngDataUrl("),
   extractFunction("function u8ToPngDataUrl("),
   extractFunction("function dataUrlToU8("),
+  extractFunction("function pngDataUrlByteLength("),
   extractFunction("function trimmedItemFitsImportLimit("),
   extractFunction("function assertObsSnapshotLoadable("),
   extractFunction("function cloneJsonValue("),
@@ -397,6 +398,10 @@ await expectReject(() => parsePuruPuruPackageBlob(minimalPackageBlob({
 })), /12MB以下/);
 
 // 透明な余白を切って描き直した PNG が 3MB を越える時は、元の PNG を使う。
+// 大きさは、Data URL を戻さずに base64 の長さから出す（余りの = の数が違っても、ちょうどのバイト数になること）。
+for (const byteLength of [24, 25, 26, 27, 1000, MAX_ITEM_IMAGE_FILE_SIZE - 1, MAX_ITEM_IMAGE_FILE_SIZE]) {
+  assert.equal(pngDataUrlByteLength(u8ToPngDataUrl(pngOfSize(byteLength))), byteLength);
+}
 assert.equal(trimmedItemFitsImportLimit(u8ToPngDataUrl(pngOfSize(MAX_ITEM_IMAGE_FILE_SIZE))), true);
 assert.equal(trimmedItemFitsImportLimit(u8ToPngDataUrl(pngOfSize(MAX_ITEM_IMAGE_FILE_SIZE + 1))), false);
 

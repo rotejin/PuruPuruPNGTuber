@@ -2457,8 +2457,19 @@
     });
   }
 
+  // Data URL を戻さずに、base64 の長さから PNG のバイト数を出す。最大の寸法の画像では描き直しが数十 MB になり、
+  // 戻すと、まだ残っているキャンバスと画素の上に同じ大きさの領域を 2 つ余分に取ってしまう。
+  function pngDataUrlByteLength(dataUrl) {
+    const raw = String(dataUrl || "");
+    const comma = raw.indexOf(",");
+    if (comma < 0) return 0;
+    const base64Length = raw.length - comma - 1;
+    const padding = raw.endsWith("==") ? 2 : (raw.endsWith("=") ? 1 : 0);
+    return Math.max(0, Math.floor((base64Length * 3) / 4) - padding);
+  }
+
   function trimmedItemFitsImportLimit(dataUrl) {
-    return dataUrlToU8(dataUrl).length <= MAX_ITEM_IMAGE_FILE_SIZE;
+    return pngDataUrlByteLength(dataUrl) <= MAX_ITEM_IMAGE_FILE_SIZE;
   }
 
   async function trimTransparentItemImage(image, src, name = "PNGアイテム") {
