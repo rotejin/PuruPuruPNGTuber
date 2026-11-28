@@ -5217,6 +5217,20 @@
     }
   }
 
+  // 書き直しの途中で別のキャラに切り替えると、書き直しの相手と今のキャラが食い違う。
+  function drawingAvatarEditTargetIsOtherCharacter(session) {
+    return Boolean(
+      session?.mode === "edit" &&
+      session.targetCharacterId &&
+      session.targetCharacterId !== activeCharacterId
+    );
+  }
+
+  function drawingAvatarEditTargetName(session) {
+    const profile = characterProfilesCache.find((item) => item?.id === session?.targetCharacterId);
+    return String(profile?.name || "").trim() || "書き直し中のキャラ";
+  }
+
   function openDrawingAvatarPanel() {
     if (OBS_MODE || !ui.drawingAvatarPanel) return;
     const resumed = Boolean(drawingAvatarSession);
@@ -5229,7 +5243,9 @@
     if (!drawingAvatarSession) drawingAvatarSession = createDrawingAvatarSession();
     ui.drawingAvatarPanel.hidden = false;
     setDrawingAvatarStatus(
-      drawingAvatarSession.mode === "edit"
+      drawingAvatarEditTargetIsOtherCharacter(drawingAvatarSession)
+        ? `「${drawingAvatarEditTargetName(drawingAvatarSession)}」の書き直しを再開しました。反映すると、そのキャラに切り替えて画像を更新します。`
+        : drawingAvatarSession.mode === "edit"
         ? "このお絵描きキャラを書き直し中です。反映すると現在のキャラ画像を更新します。"
         : resumed
         ? "描きかけの内容を再開しました。完成すると新しいキャラとして追加されます。"
@@ -6288,6 +6304,11 @@
   async function updateDrawnAvatarCharacterProfileFromSession(session, loadedImages, itemLayerDrafts, drawingDraft) {
     const targetId = session?.targetCharacterId || activeCharacterId;
     if (!targetId) throw new Error("更新するお絵描きキャラが見つかりません。");
+    // 設定は今のキャラの状態から作るので、相手が今のキャラでなければ書き込まない
+    // （別のキャラの設定で上書きしてしまう）。呼ぶ前に相手のキャラへ切り替えておくこと。
+    if (targetId !== activeCharacterId) {
+      throw new Error("書き直し中のキャラに切り替えてから反映してください。");
+    }
     const current = await getCharacterProfile(targetId);
     if (!current) throw new Error("更新するお絵描きキャラが見つかりません。");
     if (current.source?.kind !== DRAWN_AVATAR_SOURCE_KIND) {
@@ -6347,6 +6368,15 @@
       const itemLayerDrafts = await buildDrawnAvatarItemLayerDrafts(session);
       const drawingDraft = await serializeDrawingAvatarSession(session);
       if (session.mode === "edit") {
+        if (drawingAvatarEditTargetIsOtherCharacter(session)) {
+          // 書き直しの途中で別のキャラに切り替えていた。先に書き直しの相手へ切り替える
+          // （今のキャラの未保存の変更は、切り替えの前に保存される）。
+          setDrawingAvatarStatus("書き直し中のキャラに切り替えています…");
+          const switched = await switchCharacterProfile(session.targetCharacterId);
+          if (!switched || session.targetCharacterId !== activeCharacterId) {
+            throw new Error("書き直し中のキャラに切り替えられなかったため、反映していません。キャラ一覧から書き直し中のキャラに切り替えてから、もう一度反映してください。");
+          }
+        }
         setDrawingAvatarStatus("表情差分を合成して、現在のお絵描きキャラへ反映しています…");
         await updateDrawnAvatarCharacterProfileFromSession(session, loadedImages, itemLayerDrafts, drawingDraft);
       } else {
@@ -6619,39 +6649,15 @@
     const profiles = await listCharacterProfiles();
     if (profiles.some((profile) => managedDemoAvatarSourceKindForProfile(profile) === DEMO_AVATAR02_SOURCE_KIND)) return false;
 
-    const isPrimaryCharacterProfile = (profile) =>
-      profile?.source?.kind === "default" || String(profile?.name || "") === "キャラ1";
-    const duplicateTarget = profiles.find((profile) =>
-      !isPrimaryCharacterProfile(profile) &&
-      (profile.source?.kind === "duplicate" || /コピー/.test(String(profile.name || "")))
-    );
-    const fallbackTarget = profiles.find((profile) => !isPrimaryCharacterProfile(profile));
-    const target = duplicateTarget || fallbackTarget || null;
+    // 利用者のキャラは置き換えない。キャラ3と同じく、新しいキャラとして足すだけにする
+    // （以前は「コピー」や最後に使った別キャラを、このキャラで上書きしていた）。
     const record = await buildCharacterProfileRecordFromAssetMap({
       assetMap: DEMO_AVATAR02_ASSETS,
       name: "キャラ2",
       sourceKind: DEMO_AVATAR02_SOURCE_KIND,
       settingsUrl: DEMO_AVATAR02_SETTINGS_URL,
-      replaceId: target?.id || null,
-      createdAt: target?.createdAt || null,
     });
-    if (target?.lastUsedAt) record.lastUsedAt = target.lastUsedAt;
     await putCharacterProfile(record);
-
-    if (target?.id && target.id === activeCharacterId) {
-      suspendCharacterDirtyTracking += 1;
-      try {
-        await applyCharacterProfileRecord(record, {
-          preserveGlobalRuntime: true,
-          skipActiveUpdate: true,
-        });
-        activeCharacterId = record.id;
-        rememberActiveCharacterId(record.id);
-        updateCharacterSaveStatus("保存済み");
-      } finally {
-        suspendCharacterDirtyTracking = Math.max(0, suspendCharacterDirtyTracking - 1);
-      }
-    }
     return true;
   }
 

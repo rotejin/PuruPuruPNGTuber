@@ -5,7 +5,14 @@ All notable changes to PuruPuru PNGTuber will be documented here.
 
 ## Unreleased
 
-アプリの動きは、v0.1.0 と同じです。 / The app behaves the same as v0.1.0.
+### 修正 / Fixed
+
+- お絵描きキャラの「書き直し」を開いたまま別のキャラに切り替えてから反映すると、書き直したキャラの動きの設定が、その時に表示していたキャラの設定で置き換わっていた。表示していたキャラのまだ保存されていない変更も消えていた。今は、反映するときに書き直しのキャラへ切り替えてから更新する（切り替えの前に、表示していたキャラの変更を保存する）。切り替えられない時は反映しない。
+- 同梱の「キャラ2」を自動で登録するとき、条件によっては、利用者が作ったキャラ（コピーや読み込んだキャラなど）をキャラ2で上書きしていた。今は「キャラ3」と同じく、新しいキャラとして足すだけで、既存のキャラは置き換えない。
+
+Re-editing a drawn character, switching to another character, and then applying the edit replaced the drawn character's motion settings with those of the character on screen, and lost that character's unsaved changes. Applying now switches back to the drawn character first (saving the current character's changes before the switch), and does nothing if the switch fails. Seeding the bundled "キャラ2" could overwrite one of the user's own characters (a copy, an imported character, and so on); it is now always added as a new character, like "キャラ3".
+
+### その他 / Other
 
 - セキュリティポリシー、サポート、開発への参加の案内、Issue と Pull Request のテンプレートを、日本語と英語の併記にし、公開前のままだった記述を直した。作者の連絡先（X）を足した。
 - GitHub Actions を更新した（checkout v7.0.1、setup-python v7.1.0、setup-node v7.1.0）。
