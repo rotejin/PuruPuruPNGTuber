@@ -248,6 +248,10 @@ class NoCacheHandler(SimpleHTTPRequestHandler):
 
         return True
 
+    def is_trusted_static_host(self) -> bool:
+        # 静的な配信でも Host を確かめる（DNS リバインディングで、ほかのサイトから手元のファイルを読まれないように）。
+        return header_hostname(self.headers.get("Host")) in TRUSTED_API_HOSTS
+
     def is_trusted_api_read_request(self) -> bool:
         return self.is_trusted_api_client()
 
@@ -281,7 +285,7 @@ class NoCacheHandler(SimpleHTTPRequestHandler):
     def handle_obs_events(self) -> None:
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-        self.send_header("Cache-Control", "no-store")
+        # Cache-Control は end_headers が付ける（ここでも付けると 2 回送っていた）。
         self.send_header("Connection", "keep-alive")
         self.end_headers()
 
@@ -321,6 +325,10 @@ class NoCacheHandler(SimpleHTTPRequestHandler):
             return
         if request_path == "/api/obs/events":
             self.handle_obs_events()
+            return
+        if not self.is_trusted_static_host():
+            self.close_connection = True
+            self.send_error(403, "Forbidden")
             return
         if not self.is_allowed_path():
             self.send_error(404, "Not Found")
@@ -369,6 +377,10 @@ class NoCacheHandler(SimpleHTTPRequestHandler):
         self.send_error(404, "Not Found")
 
     def do_HEAD(self) -> None:
+        if not self.is_trusted_static_host():
+            self.close_connection = True
+            self.send_error(403, "Forbidden")
+            return
         if not self.is_allowed_path():
             self.send_error(404, "Not Found")
             return

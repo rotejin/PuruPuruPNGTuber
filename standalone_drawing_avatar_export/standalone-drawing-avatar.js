@@ -6,6 +6,9 @@
   const H = 1536;
   const MAX_ITEMS = 8;
   const MAX_IMPORTED_IMAGES_PER_LAYER = 16;
+  // ブラシの太さは、スライダー（brushSize: min 2・max 160）と同じ範囲にする（[ ] で 400 まで太くできていた）。
+  const BRUSH_SIZE_MIN = 2;
+  const BRUSH_SIZE_MAX = 160;
   const MAX_HISTORY = 30;
   const MAX_HISTORY_BYTES = 96 * 1024 * 1024;
   const ONION = 0.35;
@@ -1002,7 +1005,7 @@
     app = { layers: ordered, nextId: Math.max(next, project.nextId || 0), itemCount: Math.max(project.itemCount || 0, items.length),
       activeId: ordered.some((l) => l.id === project.activeId) ? project.activeId : ordered[0].id, undo: [], redo: [],
       tool: ["brush", "fill", "eraser"].includes(project.tool) ? project.tool : "brush",
-      size: Math.round(clamp(project.size || 14, 1, 400)), softness: Math.round(clamp(project.softness || 0, 0, 100)),
+      size: Math.round(clamp(project.size || 14, BRUSH_SIZE_MIN, BRUSH_SIZE_MAX)), softness: Math.round(clamp(project.softness || 0, 0, 100)),
       stab: Math.round(clamp(project.stab ?? 30, 0, 100)), pressure: project.pressure !== false,
       color: hex(project.color) || "#3c3026", swatchIndex: Math.round(clamp(project.swatchIndex || 0, 0, 99)), onion: project.onion !== false };
     if (Array.isArray(project.swatches)) swatchButtons().forEach((b, i) => { const c = hex(project.swatches[i]); if (c) b.dataset.color = c; });
@@ -1108,7 +1111,7 @@
     ui.brush.onclick = () => { app.tool = "brush"; update({ list: false }); };
     ui.fill.onclick = () => { app.tool = "fill"; update({ list: false }); };
     ui.eraser.onclick = () => { app.tool = "eraser"; update({ list: false }); };
-    ui.brushSize.oninput = (e) => { app.size = Math.round(clamp(e.target.value, 1, 400)); syncTools(); };
+    ui.brushSize.oninput = (e) => { app.size = Math.round(clamp(e.target.value, BRUSH_SIZE_MIN, BRUSH_SIZE_MAX)); syncTools(); };
     ui.softness.oninput = (e) => { app.softness = Math.round(clamp(e.target.value, 0, 100)); syncTools(); };
     ui.stab.oninput = (e) => { app.stab = Math.round(clamp(e.target.value, 0, 100)); syncTools(); };
     ui.pressure.onchange = (e) => { app.pressure = Boolean(e.target.checked); };
@@ -1197,8 +1200,8 @@
       if (k === "b") { app.tool = "brush"; update({ list: false }); }
       else if (k === "g") { app.tool = "fill"; update({ list: false }); }
       else if (k === "e") { app.tool = "eraser"; update({ list: false }); }
-      else if (k === "[") { app.size = Math.max(1, Math.round(app.size * .85) - 1); syncTools(); }
-      else if (k === "]") { app.size = Math.min(400, Math.round(app.size * 1.18) + 1); syncTools(); }
+      else if (k === "[") { app.size = Math.max(BRUSH_SIZE_MIN, Math.round(app.size * .85) - 1); syncTools(); }
+      else if (k === "]") { app.size = Math.min(BRUSH_SIZE_MAX, Math.round(app.size * 1.18) + 1); syncTools(); }
       else if (k === "+" || k === "=") zoomAt(viewW / 2, viewH / 2, 1.25);
       else if (k === "-") zoomAt(viewW / 2, viewH / 2, .8);
       else if (k === "0") { fitView(); scheduleRender(); drawOverlay(); }

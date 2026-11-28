@@ -13,6 +13,7 @@ This directory contains the bundled demo avatar used by PuruPuru PNGTuber.
 - `eyes-closed-mouth-half.png`
 - `eyes-closed-mouth-open.png`
 - `items/body.png`
+- `items/hairpin.png`
 - `default-settings.json`
 
 ## Canvas size
