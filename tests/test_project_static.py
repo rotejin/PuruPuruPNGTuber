@@ -1189,6 +1189,32 @@ class ProjectStaticTests(unittest.TestCase):
         flush_body = self.js_function_body(app, "async function flushActiveCharacterAutosave(")
         self.assertNotIn("buildPuruPuruPackagePayload", flush_body)
 
+    def test_button_changes_mark_character_unsaved(self) -> None:
+        app = self.read_text("app.js")
+        # キャラに保存される値を変えるボタンは、未保存の印を付けて自動保存を走らせる。
+        for expected in [
+            'markActiveCharacterDirtyUnlessUnchanged(autoPlaceHighlightPoints(), "highlight-auto-place")',
+            'markActiveCharacterDirtyUnlessUnchanged(autoDetectFaceDepthAnchors(), "face-depth-auto")',
+            'markActiveCharacterDirtyUnlessUnchanged(autoDetectNeckPivot(), "neck-pivot-auto")',
+            'markActiveCharacterDirtyUnlessUnchanged(resetHairBundleTemplate(), "hair-bundle-template")',
+            'markActiveCharacterDirty("settings", "eye-auto")',
+            'markActiveCharacterDirty("settings", "warp-reset-key")',
+            'markActiveCharacterDirtyUnlessUnchanged(loadSavedDeformers(), "warp-load")',
+            'markActiveCharacterDirty("settings", "warp-reset-all")',
+            'markActiveCharacterDirtyUnlessUnchanged(restoreAdjustSnapshot(), "restore-snapshot")',
+        ]:
+            self.assertIn(expected, app)
+        self.assertEqual(app.count('markActiveCharacterDirty("settings", "wizard-view")'), 4)
+        helper_body = self.js_function_body(app, "function markActiveCharacterDirtyUnlessUnchanged(")
+        self.assertIn("if (result === false) return;", helper_body)
+        restore_body = self.js_function_body(app, "function restoreAdjustSnapshot(")
+        self.assertIn("return false;", restore_body)
+        self.assertIn("return true;", restore_body)
+        # .purupuru のサムネイルは、読み込みの上限に収まる縮小版にする。
+        package_body = self.js_function_body(app, "async function buildPuruPuruPackagePayload(")
+        self.assertIn("await captureCharacterThumbnailDataUrl()", package_body)
+        self.assertNotIn("canvas.toBlob(", package_body)
+
     def test_drawing_avatar_feature_is_wired(self) -> None:
         html = self.read_text("index.html")
         css = self.read_text("styles.css")
