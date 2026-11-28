@@ -826,6 +826,8 @@
   // SSE で config を受け取ったか。受け取っていれば、起動時の config の取得は当てない（一度も設定されていない時も
   // サーバーは既定の "light" を返すので、後から当てると、スナップショットのプリセットを間違って上書きする）。
   let obsConfigEventReceived = false;
+  // 受け取った snapshot・config のイベントの数。起動時の読み込みが列に入った後に届いたかを見る。
+  let obsOrderedEventCount = 0;
   let animationSeconds = 0;
   let motionFrameId = 0;
   let headOffsetCacheFrame = -1;
@@ -6870,11 +6872,14 @@
   // 再接続のたびにサーバーが最新を送り直すので、起動直後の読み込みと重なっても、画像の読み直しは 1 回で済む。
   function requestObsSnapshotLoad(expectedCreatedAt = "", options = null) {
     const onlyIfNothingApplied = Boolean(options?.onlyIfNothingApplied);
+    const orderedEventCountAtRequest = obsOrderedEventCount;
     return enqueueObsApply(() => {
       if (expectedCreatedAt && expectedCreatedAt === obsAppliedSnapshotCreatedAt) return true;
       // 起動時の読み込み: 接続の直後に送り直されたイベントで当て済みなら、取り直さない。
       if (onlyIfNothingApplied && obsAppliedSnapshotCreatedAt) return true;
-      return loadObsSnapshotIfAvailable(expectedCreatedAt);
+      // 起動時の読み込みは、列に入った後に snapshot・config のイベントが届いていたら当てない
+      // （それらが届いた順に当たり、最新のスナップショットも自分のイベントの番で当たる）。
+      return loadObsSnapshotIfAvailable(expectedCreatedAt, onlyIfNothingApplied ? orderedEventCountAtRequest : null);
     });
   }
 
@@ -6904,6 +6909,7 @@
       });
       es.addEventListener("snapshot", (event) => {
         rememberObsEventId(event);
+        obsOrderedEventCount += 1;
         let createdAt = "";
         try {
           createdAt = String(sanitizeImportedJsonValue(JSON.parse(event.data))?.createdAt || "");
@@ -6917,6 +6923,7 @@
           rememberObsEventId(event);
           const config = sanitizeImportedJsonValue(JSON.parse(event.data));
           obsConfigEventReceived = true;
+          obsOrderedEventCount += 1;
           // 読み込み中のスナップショットの後に当てる（届いた順＝サーバーの番号の順）。
           void enqueueObsApply(() => applyObsPresetConfig(config, { announce: true }));
         } catch (error) {
@@ -7106,7 +7113,7 @@
     return true;
   }
 
-  async function loadObsSnapshotIfAvailable(expectedCreatedAt = "") {
+  async function loadObsSnapshotIfAvailable(expectedCreatedAt = "", orderedEventCountAtRequest = null) {
     if (!OBS_MODE) return false;
     try {
       const response = await fetch("/api/obs/snapshot", { cache: "no-store" });
@@ -7118,6 +7125,7 @@
       // イベントで待っていた物より新しいスナップショットが届いた時は、ここでは当てない。その新しい物は、
       // 自分のイベントの番（間に届いたプリセットの後）で当たる。先に当てると、間のプリセットが上書きしてしまう。
       if (expectedCreatedAt && createdAt !== expectedCreatedAt) return false;
+      if (orderedEventCountAtRequest !== null && orderedEventCountAtRequest !== obsOrderedEventCount) return false;
       if (createdAt && createdAt === obsAppliedSnapshotCreatedAt) return true;
       const applied = await applyObsSnapshot(snapshot);
       if (applied) obsAppliedSnapshotCreatedAt = createdAt;

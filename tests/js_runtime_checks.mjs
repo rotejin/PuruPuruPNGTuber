@@ -767,8 +767,9 @@ async function applyObsSnapshot(snapshot) {
 }
 function applyObsPresetConfig(config) { preset = config.preset; }
 function setObsStatus() {}
-function snapshotEvent(createdAt) { return requestObsSnapshotLoad(createdAt); }
-function configEvent(value) { obsConfigEventReceived = true; return enqueueObsApply(() => applyObsPresetConfig({ preset: value })); }
+let obsOrderedEventCount = 0;
+function snapshotEvent(createdAt) { obsOrderedEventCount += 1; return requestObsSnapshotLoad(createdAt); }
+function configEvent(value) { obsOrderedEventCount += 1; obsConfigEventReceived = true; return enqueueObsApply(() => applyObsPresetConfig({ preset: value })); }
 ${extractFunction("function enqueueObsApply(")}
 ${extractFunction("function requestObsSnapshotLoad(")}
 ${extractFunction("async function loadObsSnapshotIfAvailable(")}
@@ -799,6 +800,26 @@ ${extractFunction("async function loadObsSnapshotIfAvailable(")}
   await obsApplyChain;
   assert.equal(preset, "e");
   assert.deepEqual(applied, ["B", "E"]);
+
+  // 4. 起動時の読み込み（待っている物が無い）が列に入った後に「プリセット f → さらに新しいスナップショット G」が届く。
+  //    起動時の読み込みが最新（G）を先に当てると、その後の f が G のプリセットを上書きしていた。
+  obsAppliedSnapshotCreatedAt = "";
+  applied.length = 0;
+  serverSnapshot = { type: "purupuru-obs-snapshot", createdAt: "G", preset: "g" };
+  requestObsSnapshotLoad("", { onlyIfNothingApplied: true });
+  configEvent("f");
+  snapshotEvent("G");
+  await obsApplyChain;
+  assert.equal(preset, "g");
+  assert.deepEqual(applied, ["G"]);
+
+  // 5. 何も届かない時は、起動時の読み込みで当てる。
+  obsAppliedSnapshotCreatedAt = "";
+  applied.length = 0;
+  serverSnapshot = { type: "purupuru-obs-snapshot", createdAt: "H", preset: "h" };
+  await requestObsSnapshotLoad("", { onlyIfNothingApplied: true });
+  assert.equal(preset, "h");
+  assert.deepEqual(applied, ["H"]);
 })();
 `;
 
