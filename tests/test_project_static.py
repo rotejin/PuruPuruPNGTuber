@@ -872,6 +872,9 @@ class ProjectStaticTests(unittest.TestCase):
         load_body = self.js_function_body(app, "async function loadObsSnapshotIfAvailable(")
         self.assertIn("if (createdAt && createdAt === obsAppliedSnapshotCreatedAt) return true;", load_body)
         self.assertIn("if (applied) obsAppliedSnapshotCreatedAt = createdAt;", load_body)
+        # 待っていた物より新しいスナップショットは、自分のイベントの番で当てる（間のプリセットの後）。
+        self.assertIn("if (expectedCreatedAt && createdAt !== expectedCreatedAt) return false;", load_body)
+        self.assertIn("return loadObsSnapshotIfAvailable(expectedCreatedAt);", self.js_function_body(app, "function requestObsSnapshotLoad("))
         # 起動の読み込み（既定のキャラ）が終わってから、プリセット → スナップショットの順に当てる。
         ready = app.index("resolveObsSnapshotLoadsReady?.();")
         startup_config = app.index("enqueueObsApply(() => (obsConfigEventReceived ? true : loadObsConfigIfAvailable()))")

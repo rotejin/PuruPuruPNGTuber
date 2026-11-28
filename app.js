@@ -6874,7 +6874,7 @@
       if (expectedCreatedAt && expectedCreatedAt === obsAppliedSnapshotCreatedAt) return true;
       // 起動時の読み込み: 接続の直後に送り直されたイベントで当て済みなら、取り直さない。
       if (onlyIfNothingApplied && obsAppliedSnapshotCreatedAt) return true;
-      return loadObsSnapshotIfAvailable();
+      return loadObsSnapshotIfAvailable(expectedCreatedAt);
     });
   }
 
@@ -7106,7 +7106,7 @@
     return true;
   }
 
-  async function loadObsSnapshotIfAvailable() {
+  async function loadObsSnapshotIfAvailable(expectedCreatedAt = "") {
     if (!OBS_MODE) return false;
     try {
       const response = await fetch("/api/obs/snapshot", { cache: "no-store" });
@@ -7115,6 +7115,9 @@
       // 一律の 5MB だと、編集画面が送れた大きめの画像（PNG で約 3.75MB 以上）を、ここで断っていた。
       const snapshot = sanitizeImportedJsonValue(await response.json(), 0, null, MAX_OBS_SNAPSHOT_DATA_URL_SIZE);
       const createdAt = String(snapshot?.createdAt || "");
+      // イベントで待っていた物より新しいスナップショットが届いた時は、ここでは当てない。その新しい物は、
+      // 自分のイベントの番（間に届いたプリセットの後）で当たる。先に当てると、間のプリセットが上書きしてしまう。
+      if (expectedCreatedAt && createdAt !== expectedCreatedAt) return false;
       if (createdAt && createdAt === obsAppliedSnapshotCreatedAt) return true;
       const applied = await applyObsSnapshot(snapshot);
       if (applied) obsAppliedSnapshotCreatedAt = createdAt;
