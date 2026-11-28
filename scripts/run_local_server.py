@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import secrets
 import threading
 import time
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
@@ -38,58 +39,92 @@ CONTENT_SECURITY_POLICY = (
 
 
 class ObsHub:
-    def __init__(self) -> None:
+    # 再接続の直後に送り直す入力（顔の向き・声）は、この秒数より新しい物だけ。
+    # 古い入力を送ると、OBS の画面が約 1.2 秒、前の向きで固まる。
+    INPUT_RESEND_MAX_AGE_SECONDS = 2.0
+
+    def __init__(self, clock=time.monotonic) -> None:
         self._condition = threading.Condition()
+        self._clock = clock
         self._seq = 0
+        # サーバーを起動し直すと変わる。イベントの id に付け、前のサーバーの id で再接続されたら、最新を全部送り直す。
+        self.boot_id = secrets.token_hex(4)
         self.latest_input: dict | None = None
         self.latest_snapshot: dict | None = None
         self.latest_config: dict = {"preset": "light"}
-        self.latest_event: tuple[str, dict] | None = None
+        # 種類ごとに、最後の 1 件と、その番号・時刻を持つ。1 つの枠だけだと、毎秒 20〜30 回の input が、
+        # SSE で送る前の snapshot・config を上書きして消していた。
+        self._latest_events: dict[str, tuple[int, dict, float]] = {}
+
+    def _publish(self, event_name: str, payload: dict) -> int:
+        self._seq += 1
+        self._latest_events[event_name] = (self._seq, payload, self._clock())
+        self._condition.notify_all()
+        return self._seq
 
     def set_input(self, payload: dict) -> int:
         with self._condition:
-            self._seq += 1
             self.latest_input = payload
-            self.latest_event = ("input", payload)
-            self._condition.notify_all()
-            return self._seq
+            return self._publish("input", payload)
 
-    def wait_next(self, last_seq: int, timeout: float = 10.0) -> tuple[int, str, dict | None]:
+    def event_id(self, seq: int) -> str:
+        return f"{self.boot_id}-{seq}"
+
+    def parse_event_id(self, value: str | None) -> int:
+        text = str(value or "").strip()
+        prefix = f"{self.boot_id}-"
+        if text.startswith(prefix):
+            return parse_nonnegative_int(text[len(prefix):])
+        # 前のサーバーの id・古い形式の番号・id なし: まだ何も受け取っていない扱いにして、最新を送り直す。
+        return 0
+
+    def wait_next(self, last_seq: int, timeout: float = 10.0) -> tuple[int, list[tuple[int, str, dict]]]:
+        """last_seq より新しいイベントを、種類ごとに最新の 1 件ずつ、番号の順に返す。"""
         with self._condition:
             last_seq = min(last_seq, self._seq)
-            deadline = time.monotonic() + timeout
+            deadline = self._clock() + timeout
             while self._seq == last_seq:
-                remaining = deadline - time.monotonic()
+                remaining = deadline - self._clock()
                 if remaining <= 0:
                     break
                 self._condition.wait(remaining)
-            if not self.latest_event:
-                return self._seq, "input", self.latest_input
-            event_name, payload = self.latest_event
-            return self._seq, event_name, payload
+            now = self._clock()
+            events: list[tuple[int, str, dict]] = []
+            for event_name, (seq, payload, published_at) in self._latest_events.items():
+                if seq <= last_seq:
+                    continue
+                if event_name == "input" and now - published_at > self.INPUT_RESEND_MAX_AGE_SECONDS:
+                    continue
+                events.append((seq, event_name, payload))
+            events.sort(key=lambda event: event[0])
+            return self._seq, events
 
     def set_snapshot(self, payload: dict) -> None:
         with self._condition:
-            self._seq += 1
             self.latest_snapshot = payload
-            self.latest_event = (
+            self._publish(
                 "snapshot",
                 {
                     "createdAt": payload.get("createdAt"),
                     "version": payload.get("version"),
                 },
             )
-            self._condition.notify_all()
+
+    def snapshot_response(self) -> dict:
+        """GET /api/obs/snapshot の中身。スナップショットの番号（イベントの id と同じ）を obsRevision に添える。"""
+        with self._condition:
+            if not self.latest_snapshot or "snapshot" not in self._latest_events:
+                return {}
+            seq = self._latest_events["snapshot"][0]
+            return {**self.latest_snapshot, "obsRevision": self.event_id(seq)}
 
     def set_config(self, payload: dict) -> None:
         preset = str(payload.get("preset") or "light")
         if preset not in {"light", "standard", "high"}:
             preset = "light"
         with self._condition:
-            self._seq += 1
             self.latest_config = {"preset": preset}
-            self.latest_event = ("config", self.latest_config)
-            self._condition.notify_all()
+            self._publish("config", self.latest_config)
 
 
 OBS_HUB = ObsHub()
@@ -291,22 +326,24 @@ class NoCacheHandler(SimpleHTTPRequestHandler):
 
         query = parse_qs(urlsplit(self.path).query)
         query_last_event_id = (query.get("lastEventId") or [""])[0]
-        last_seq = parse_nonnegative_int(self.headers.get("Last-Event-ID") or query_last_event_id)
+        last_seq = OBS_HUB.parse_event_id(self.headers.get("Last-Event-ID") or query_last_event_id)
         try:
             while True:
-                seq, event_name, payload = OBS_HUB.wait_next(last_seq, timeout=10.0)
-                if seq == last_seq:
+                seq, events = OBS_HUB.wait_next(last_seq, timeout=10.0)
+                # サーバーの番号に追いつく（送らなかった古い入力の分も）。こうしないと、待たずに戻り続ける。
+                last_seq = seq
+                if not events:
+                    # 何も無い時は ping だけ。以前は、再起動の後に空の input を送り、OBS の顔が約 1.2 秒正面で固まった。
                     self.wfile.write(b": ping\n\n")
                     self.wfile.flush()
                     continue
-
-                last_seq = seq
-                data = json.dumps(payload or {}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-                self.wfile.write(f"event: {event_name}\n".encode("ascii"))
-                self.wfile.write(f"id: {seq}\n".encode("ascii"))
-                self.wfile.write(b"data: ")
-                self.wfile.write(data)
-                self.wfile.write(b"\n\n")
+                for event_seq, event_name, payload in events:
+                    data = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                    self.wfile.write(f"event: {event_name}\n".encode("ascii"))
+                    self.wfile.write(f"id: {OBS_HUB.event_id(event_seq)}\n".encode("ascii"))
+                    self.wfile.write(b"data: ")
+                    self.wfile.write(data)
+                    self.wfile.write(b"\n\n")
                 self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError, OSError):
             return
@@ -318,7 +355,7 @@ class NoCacheHandler(SimpleHTTPRequestHandler):
             self.send_json(403, {"ok": False})
             return
         if request_path == "/api/obs/snapshot":
-            self.send_json(200, OBS_HUB.latest_snapshot or {})
+            self.send_json(200, OBS_HUB.snapshot_response())
             return
         if request_path == "/api/obs/config":
             self.send_json(200, OBS_HUB.latest_config)

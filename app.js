@@ -811,7 +811,20 @@
   };
   let obsEventSource = null;
   let obsEventReconnectTimer = null;
-  let obsLastEventId = 0;
+  // 最後に受け取ったイベントの id（サーバーの起動ごとの印つき）。再接続の時に渡し、取りこぼした物を送り直してもらう。
+  let obsLastEventId = "";
+  // 読み込み済みのスナップショットの番号（サーバーが付ける。SSE のイベントの id と同じ、起動の印つきの番号）。
+  // 再接続の時に送り直された同じ物は、画像を読み直さない。createdAt（ミリ秒まで）では、同じミリ秒の 2 つを見分けられない。
+  let obsAppliedSnapshotRevision = "";
+  // OBS の画面の状態（スナップショットとプリセット）は、SSE のイベントだけで決め、届いた順に 1 つずつ当てる。
+  // サーバーは、つながった直後に最新の snapshot・config を番号の順に送り直すので、起動時に別に取りには行かない
+  // （イベントと関係なく最新を取ってきて当てると、間に届いたプリセットとの順番が崩れる）。
+  // スナップショットにもプリセットが入っているので、並べないと、後から終わった古いスナップショットが新しいプリセットを上書きする。
+  // 起動の読み込み（既定のキャラ）が終わるまでは待たせる。先に当てると、後から既定のキャラで上書きされてしまう。
+  let resolveObsSnapshotLoadsReady = null;
+  let obsApplyChain = new Promise((resolve) => {
+    resolveObsSnapshotLoadsReady = resolve;
+  }).then(() => false);
   let animationSeconds = 0;
   let motionFrameId = 0;
   let headOffsetCacheFrame = -1;
@@ -3052,20 +3065,6 @@
       return response.ok;
     } catch (error) {
       console.warn("OBSプリセット共有に失敗しました。", error);
-      return false;
-    }
-  }
-
-  async function loadObsConfigIfAvailable() {
-    if (!OBS_MODE) return false;
-    try {
-      const response = await fetch("/api/obs/config", { cache: "no-store" });
-      if (!response.ok) return false;
-      const config = sanitizeImportedJsonValue(await response.json());
-      applyObsPresetConfig(config);
-      return true;
-    } catch (error) {
-      console.warn("OBS preset config load failed", error);
       return false;
     }
   }
@@ -6841,10 +6840,30 @@
     }, 1500);
   }
 
+  function rememberObsEventId(event) {
+    // 最大値ではなく、最後に受け取った id を覚える。サーバーを起動し直すと番号が 1 から始まるため。
+    const id = String(event?.lastEventId || "");
+    if (id) obsLastEventId = id;
+  }
+
+  function enqueueObsApply(task) {
+    obsApplyChain = obsApplyChain.catch(() => false).then(task);
+    return obsApplyChain;
+  }
+
+  // スナップショットのイベントの番で読み込む。読み込み済みと同じ物（番号が同じ）は読み直さない
+  // （再接続のたびにサーバーが最新を送り直すため）。
+  function requestObsSnapshotLoad(expectedRevision = "") {
+    return enqueueObsApply(() => {
+      if (expectedRevision && expectedRevision === obsAppliedSnapshotRevision) return true;
+      return loadObsSnapshotIfAvailable(expectedRevision);
+    });
+  }
+
   function connectObsEventSource() {
     if (!OBS_MODE || obsEventSource) return;
     try {
-      const eventUrl = obsLastEventId > 0 ? `/api/obs/events?lastEventId=${encodeURIComponent(String(obsLastEventId))}` : "/api/obs/events";
+      const eventUrl = obsLastEventId ? `/api/obs/events?lastEventId=${encodeURIComponent(obsLastEventId)}` : "/api/obs/events";
       const es = new EventSource(eventUrl);
       obsEventSource = es;
       es.addEventListener("open", () => {
@@ -6852,7 +6871,7 @@
       });
       es.addEventListener("input", (event) => {
         try {
-          obsLastEventId = Math.max(obsLastEventId, Math.round(Number(event.lastEventId) || 0));
+          rememberObsEventId(event);
           const data = sanitizeImportedJsonValue(JSON.parse(event.data));
           obsExternalInput.targetX = clamp(Number(data.targetX) || 0, -3, 3);
           obsExternalInput.targetY = clamp(Number(data.targetY) || 0, -3, 3);
@@ -6866,13 +6885,16 @@
         }
       });
       es.addEventListener("snapshot", (event) => {
-        obsLastEventId = Math.max(obsLastEventId, Math.round(Number(event.lastEventId) || 0));
-        loadObsSnapshotIfAvailable();
+        rememberObsEventId(event);
+        // スナップショットのイベントの id が、そのスナップショットの番号（サーバーの応答の obsRevision と同じ）。
+        void requestObsSnapshotLoad(String(event.lastEventId || ""));
       });
       es.addEventListener("config", (event) => {
         try {
-          obsLastEventId = Math.max(obsLastEventId, Math.round(Number(event.lastEventId) || 0));
-          applyObsPresetConfig(sanitizeImportedJsonValue(JSON.parse(event.data)), { announce: true });
+          rememberObsEventId(event);
+          const config = sanitizeImportedJsonValue(JSON.parse(event.data));
+          // 読み込み中のスナップショットの後に当てる（届いた順＝サーバーの番号の順）。
+          void enqueueObsApply(() => applyObsPresetConfig(config, { announce: true }));
         } catch (error) {
           console.warn("OBS config parse failed", error);
         }
@@ -7060,7 +7082,7 @@
     return true;
   }
 
-  async function loadObsSnapshotIfAvailable() {
+  async function loadObsSnapshotIfAvailable(expectedRevision = "") {
     if (!OBS_MODE) return false;
     try {
       const response = await fetch("/api/obs/snapshot", { cache: "no-store" });
@@ -7068,7 +7090,14 @@
       // 画像の Data URL は、アイテムの上限まで受け付ける（アバター画像は loadImageFromDataUrl が 1 枚 12MB で確かめる）。
       // 一律の 5MB だと、編集画面が送れた大きめの画像（PNG で約 3.75MB 以上）を、ここで断っていた。
       const snapshot = sanitizeImportedJsonValue(await response.json(), 0, null, MAX_OBS_SNAPSHOT_DATA_URL_SIZE);
-      return await applyObsSnapshot(snapshot);
+      const revision = String(snapshot?.obsRevision || "");
+      // イベントで待っていた物より新しいスナップショットが届いた時は、ここでは当てない。その新しい物は、
+      // 自分のイベントの番（間に届いたプリセットの後）で当たる。先に当てると、間のプリセットが上書きしてしまう。
+      if (expectedRevision && revision !== expectedRevision) return false;
+      if (revision && revision === obsAppliedSnapshotRevision) return true;
+      const applied = await applyObsSnapshot(snapshot);
+      if (applied) obsAppliedSnapshotRevision = revision;
+      return applied;
     } catch (error) {
       console.warn("OBS snapshot load failed", error);
       setObsStatus("OBSスナップショットを読み込めなかったため、現在のキャラ設定で続行します。");
@@ -14504,9 +14533,11 @@
     .then(async () => {
       await new Promise((resolve) => requestAnimationFrame(resolve));
       if (!OBS_MODE) await initializeCharacterLibraryAfterAssetsReady();
-      return Promise.all([loadObsSnapshotIfAvailable(), loadObsConfigIfAvailable()]);
+      // OBS の画面のスナップショットとプリセットは、SSE のイベント（つながった直後に送り直される最新を含む）で当てる。
+      resolveObsSnapshotLoadsReady?.();
     })
     .catch((error) => {
+      resolveObsSnapshotLoadsReady?.();
       loadError = error instanceof Error ? error.message : String(error);
       setStatus("error");
       console.error("loadAssets failed", error);
