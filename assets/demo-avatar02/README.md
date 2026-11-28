@@ -13,6 +13,7 @@ This directory contains a second bundled demo avatar used to test multi-characte
 - `eyes-closed-mouth-half.png`
 - `eyes-closed-mouth-open.png`
 - `eye-highlight.png`
+- `default-settings.json`
 
 ## Canvas size
 

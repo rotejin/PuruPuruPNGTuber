@@ -92,6 +92,10 @@
   const DRAWING_AVATAR_CANVAS_WIDTH = 1024;
   const DRAWING_AVATAR_CANVAS_HEIGHT = 1536;
   const DRAWING_AVATAR_MAX_ITEM_LAYERS = 8;
+  // ブラシの太さは、スライダー（index.html の drawingAvatarBrushSize: min 2・max 160）と同じ範囲にする。
+  // ショートカット [ ] で 400 まで太くできたので、スライダーは端に張り付いたまま、数字だけが 400px になっていた。
+  const DRAWING_AVATAR_BRUSH_SIZE_MIN = 2;
+  const DRAWING_AVATAR_BRUSH_SIZE_MAX = 160;
   const DRAWING_AVATAR_MAX_HISTORY = 30;
   const DRAWING_AVATAR_MAX_HISTORY_BYTES = 96 * 1024 * 1024; // undo+redo 合計のフルキャンバス snapshot 保持量の上限（メモリ膨張の抑制）。
   const DRAWING_AVATAR_ONION_ALPHA = 0.35;
@@ -6259,7 +6263,7 @@
       undoStack: [],
       redoStack: [],
       tool: ["brush", "fill", "eraser"].includes(draft.tool) ? draft.tool : "brush",
-      brushSize: Math.round(clamp(Number(draft.brushSize) || 14, 1, 400)),
+      brushSize: Math.round(clamp(Number(draft.brushSize) || 14, DRAWING_AVATAR_BRUSH_SIZE_MIN, DRAWING_AVATAR_BRUSH_SIZE_MAX)),
       brushSoftness: Math.round(clamp(Number(draft.brushSoftness) || 0, 0, 100)),
       brushStabilization: Math.round(clamp(Number(draft.brushStabilization ?? draft.stab ?? 30), 0, 100)),
       pressureEnabled: draft.pressureEnabled !== false && draft.pressure !== false,
@@ -6504,10 +6508,10 @@
     else if (key === "g") setDrawingAvatarTool("fill");
     else if (key === "e") setDrawingAvatarTool("eraser");
     else if (key === "[") {
-      session.brushSize = Math.max(1, Math.round(session.brushSize * 0.85) - 1);
+      session.brushSize = Math.max(DRAWING_AVATAR_BRUSH_SIZE_MIN, Math.round(session.brushSize * 0.85) - 1);
       syncDrawingAvatarToolControls();
     } else if (key === "]") {
-      session.brushSize = Math.min(400, Math.round(session.brushSize * 1.18) + 1);
+      session.brushSize = Math.min(DRAWING_AVATAR_BRUSH_SIZE_MAX, Math.round(session.brushSize * 1.18) + 1);
       syncDrawingAvatarToolControls();
     } else if (key === "+" || key === "=") {
       zoomDrawingAvatarAt(Math.max(1, drawingAvatarViewportWidth) / 2, Math.max(1, drawingAvatarViewportHeight) / 2, 1.25);
@@ -6557,7 +6561,7 @@
     ui.drawingAvatarEraserButton?.addEventListener("click", () => setDrawingAvatarTool("eraser"));
     ui.drawingAvatarBrushSize?.addEventListener("input", (event) => {
       if (!drawingAvatarSession) return;
-      drawingAvatarSession.brushSize = Math.round(clamp(Number(event.target.value) || 14, 1, 400));
+      drawingAvatarSession.brushSize = Math.round(clamp(Number(event.target.value) || 14, DRAWING_AVATAR_BRUSH_SIZE_MIN, DRAWING_AVATAR_BRUSH_SIZE_MAX));
       syncDrawingAvatarToolControls();
     });
     ui.drawingAvatarBrushSoftness?.addEventListener("input", (event) => {
@@ -13538,7 +13542,7 @@
     const keys = ADJUST_SECTION_KEYS[sectionName] || [];
     const baseState = baselineSettings?.state;
     if (!baseState) {
-      setEditStatus("基準値がありません。配信・保存で「現在を基準値として保存」してください。");
+      setEditStatus("基準値がありません。「はじめる」の「現在を基準値として保存」で保存してください。");
       return;
     }
     for (const key of keys) {

@@ -111,12 +111,29 @@ class ProjectStaticTests(unittest.TestCase):
         return struct.unpack(">II", data[:8])
 
     def iter_public_paths(self):
-        for path in ROOT.rglob("*"):
-            if ".git" in path.parts:
-                continue
-            if "__pycache__" in path.parts:
-                continue
-            yield path
+        # 公開される物（git が追跡している物と、まだ追加していないが無視されていない物）だけを見る。
+        # 手元の .venv・node_modules・settings/ などに入った物で、検査が落ちないように。
+        try:
+            listed = subprocess.run(
+                ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+                cwd=ROOT,
+                capture_output=True,
+                check=True,
+            ).stdout.decode("utf-8")
+        except (OSError, subprocess.CalledProcessError):
+            listed = None
+        if listed is None:
+            # git が使えない時（展開しただけのフォルダなど）は、よくある手元のフォルダを除いて全部を見る。
+            local_only = {".git", "__pycache__", ".venv", "venv", "node_modules"}
+            for path in ROOT.rglob("*"):
+                if local_only.intersection(path.relative_to(ROOT).parts):
+                    continue
+                yield path
+            return
+        for name in sorted(set(listed.split("\0")) - {""}):
+            path = ROOT / name
+            if path.exists():
+                yield path
 
     def test_public_release_files_exist(self) -> None:
         for relative in [
@@ -668,6 +685,32 @@ class ProjectStaticTests(unittest.TestCase):
             server.server_close()
             thread.join(timeout=5)
 
+    def test_local_server_checks_host_for_static_files_and_sends_cache_control_once(self) -> None:
+        server, thread = self.start_local_test_server()
+        host, port = server.server_address
+        try:
+            for method in ["GET", "HEAD"]:
+                for request_host, expected in [(f"127.0.0.1:{port}", 200), (f"localhost:{port}", 200), (f"evil.example:{port}", 403)]:
+                    with self.subTest(method=method, host=request_host):
+                        connection = HTTPConnection(host, port, timeout=5)
+                        connection.request(method, "/index.html", headers={"Host": request_host})
+                        response = connection.getresponse()
+                        response.read()
+                        connection.close()
+                        self.assertEqual(response.status, expected)
+            stream = HTTPConnection(host, port, timeout=5)
+            try:
+                stream.request("GET", "/api/obs/events")
+                response = stream.getresponse()
+                self.assertEqual(response.status, 200)
+                self.assertEqual(response.headers.get_all("Cache-Control"), ["no-store"])
+            finally:
+                stream.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+
     def test_local_server_serves_runtime_assets(self) -> None:
         server, thread = self.start_local_test_server()
         host, port = server.server_address
@@ -774,6 +817,16 @@ class ProjectStaticTests(unittest.TestCase):
             checksum_file.write_text(f"{digest}  ../escape.bin\n", encoding="utf-8")
             errors = verify_checksum_file(checksum_file)
             self.assertTrue(any("path escapes checksum directory" in error for error in errors))
+
+            # 一覧が空なら失敗する（何も確かめずに合格しない）。
+            checksum_file.write_text("# no entries\n", encoding="utf-8")
+            self.assertTrue(any("no checksum entries" in error for error in verify_checksum_file(checksum_file)))
+            # 形の違う値と、一覧に無いファイル（確かめられないまま配られる物）も見逃さない。
+            checksum_file.write_text("abc file.bin\n", encoding="utf-8")
+            self.assertTrue(any("invalid sha256" in error for error in verify_checksum_file(checksum_file)))
+            checksum_file.write_text(f"{digest} *file.bin\n", encoding="utf-8")
+            (base / "extra.bin").write_bytes(b"x")
+            self.assertEqual(verify_checksum_file(checksum_file), ["extra.bin: not listed in SHASUMS256.txt"])
 
     def test_app_security_and_package_guards_exist(self) -> None:
         app = self.read_text("app.js")
@@ -1404,6 +1457,24 @@ class ProjectStaticTests(unittest.TestCase):
                 for increment in changed_increments:
                     increment_context = fill_loop_body[max(0, increment.start() - 500):increment.start()]
                     self.assertRegex(increment_context, guarded_changed_pattern, relative)
+
+    def test_drawing_brush_size_matches_slider_range(self) -> None:
+        # ショートカット [ ] や読み込みで、スライダー（min 2・max 160）の外へ出さない（数字だけが 400px になっていた）。
+        app = self.read_text("app.js")
+        standalone = self.read_text("standalone_drawing_avatar_export/standalone-drawing-avatar.js")
+        self.assertIn('<input id="drawingAvatarBrushSize" type="range" min="2" max="160"', self.read_text("index.html"))
+        self.assertIn(
+            '<input id="brushSize" type="range" min="2" max="160"',
+            self.read_text("standalone_drawing_avatar_export/standalone-drawing-avatar.html"),
+        )
+        self.assertIn("const DRAWING_AVATAR_BRUSH_SIZE_MIN = 2;", app)
+        self.assertIn("const DRAWING_AVATAR_BRUSH_SIZE_MAX = 160;", app)
+        self.assertIn("const BRUSH_SIZE_MIN = 2;", standalone)
+        self.assertIn("const BRUSH_SIZE_MAX = 160;", standalone)
+        self.assertIn("Math.min(DRAWING_AVATAR_BRUSH_SIZE_MAX, Math.round(session.brushSize * 1.18) + 1)", app)
+        self.assertIn("Math.min(BRUSH_SIZE_MAX, Math.round(app.size * 1.18) + 1)", standalone)
+        self.assertNotIn("Math.min(400", app)
+        self.assertNotIn("Math.min(400", standalone)
 
     def test_standalone_drawing_avatar_import_limits_and_url_cleanup_are_wired(self) -> None:
         standalone = self.read_text("standalone_drawing_avatar_export/standalone-drawing-avatar.js")
