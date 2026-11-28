@@ -2013,9 +2013,13 @@
     files["manifest.json"] = textToU8(JSON.stringify(manifest, null, 2));
     files["settings.json"] = textToU8(JSON.stringify(settings, null, 2));
 
-    if (canvas?.toBlob) {
-      const thumbnailBlob = await new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
-      if (thumbnailBlob) files["thumbnail.png"] = await blobToU8(thumbnailBlob);
+    // キャラ一覧と同じ縮小サムネイル（長辺 512px）にする。ステージをそのまま書き出すと画面の大きさのままで、
+    // 読み込みの時に validateThumbnailU8（長辺 1024px・512KB まで）で捨てられ、一覧が「☆」になっていた。
+    try {
+      const thumbnailDataUrl = await captureCharacterThumbnailDataUrl();
+      if (thumbnailDataUrl) files["thumbnail.png"] = dataUrlToU8(thumbnailDataUrl);
+    } catch (error) {
+      console.warn("サムネイルを作れなかったため、サムネイルなしで書き出します。", error);
     }
 
     const zipU8 = buildStoredZip(files);
@@ -4140,6 +4144,12 @@
     }
     updateCharacterSaveStatus("未保存");
     scheduleActiveCharacterAutosave(reason);
+  }
+
+  // ボタンの処理が false を返した時（何も変えなかった時）は、印を付けない。
+  function markActiveCharacterDirtyUnlessUnchanged(result, reason) {
+    if (result === false) return;
+    markActiveCharacterDirty("settings", reason);
   }
 
   function scheduleActiveCharacterAutosave(reason = "") {
@@ -13448,7 +13458,7 @@
   function restoreAdjustSnapshot() {
     if (!adjustSnapshotState) {
       setEditStatus("保存した状態がありません。「今の状態を保存」で保存してください。");
-      return;
+      return false;
     }
     applyAllSettingsState(adjustSnapshotState);
     state.editMode = false;
@@ -13462,6 +13472,7 @@
     updateAllChangedBadges();
     setPreviewTarget(0, 0);
     setEditStatus("保存した状態に戻しました。");
+    return true;
   }
 
   function syncAllSettingControls() {
@@ -13836,20 +13847,31 @@
       closeCharacterWizard({ restore: true });
       setEditStatus("新キャラセットアップを中止しました。元の点設定に戻しました。");
     });
+    // 表示の大きさ・位置は、ウィザードを中止しても戻さない（元に戻すのは点の設定だけ）ので、ここで未保存にする。
     ui.characterWizardSizeDownButton?.addEventListener("click", () => {
       setAvatarSize(state.avatarSize - 10);
+      markActiveCharacterDirty("settings", "wizard-view");
     });
     ui.characterWizardSizeUpButton?.addEventListener("click", () => {
       setAvatarSize(state.avatarSize + 10);
+      markActiveCharacterDirty("settings", "wizard-view");
     });
     ui.characterWizardCenterButton?.addEventListener("click", () => {
       state.avatarX = 0;
       state.avatarY = 0;
+      markActiveCharacterDirty("settings", "wizard-view");
     });
-    ui.characterWizardMoveLeftButton?.addEventListener("click", () => moveCharacterWizardView(-40, 0));
-    ui.characterWizardMoveRightButton?.addEventListener("click", () => moveCharacterWizardView(40, 0));
-    ui.characterWizardMoveUpButton?.addEventListener("click", () => moveCharacterWizardView(0, -40));
-    ui.characterWizardMoveDownButton?.addEventListener("click", () => moveCharacterWizardView(0, 40));
+    for (const [button, dx, dy] of [
+      [ui.characterWizardMoveLeftButton, -40, 0],
+      [ui.characterWizardMoveRightButton, 40, 0],
+      [ui.characterWizardMoveUpButton, 0, -40],
+      [ui.characterWizardMoveDownButton, 0, 40],
+    ]) {
+      button?.addEventListener("click", () => {
+        moveCharacterWizardView(dx, dy);
+        markActiveCharacterDirty("settings", "wizard-view");
+      });
+    }
   }
 
   function bindAdjustmentRangeControls() {
@@ -13952,7 +13974,7 @@
     });
 
     ui.highlightAutoPlaceButton?.addEventListener("click", () => {
-      autoPlaceHighlightPoints();
+      markActiveCharacterDirtyUnlessUnchanged(autoPlaceHighlightPoints(), "highlight-auto-place");
     });
 
     ui.highlightSetupSaveButton?.addEventListener("click", () => {
@@ -13972,7 +13994,7 @@
     });
 
     ui.faceDepthAutoButton?.addEventListener("click", () => {
-      autoDetectFaceDepthAnchors();
+      markActiveCharacterDirtyUnlessUnchanged(autoDetectFaceDepthAnchors(), "face-depth-auto");
     });
 
     ui.faceDepthSetupSaveButton?.addEventListener("click", () => {
@@ -13992,7 +14014,7 @@
     });
 
     ui.neckPivotAutoButton?.addEventListener("click", () => {
-      autoDetectNeckPivot();
+      markActiveCharacterDirtyUnlessUnchanged(autoDetectNeckPivot(), "neck-pivot-auto");
     });
 
     ui.neckPivotSetupSaveButton?.addEventListener("click", () => {
@@ -14021,7 +14043,7 @@
     });
 
     ui.hairBundleTemplateButton?.addEventListener("click", () => {
-      resetHairBundleTemplate();
+      markActiveCharacterDirtyUnlessUnchanged(resetHairBundleTemplate(), "hair-bundle-template");
     });
 
     ui.hairBundleSetupSaveButton?.addEventListener("click", () => {
@@ -14047,6 +14069,7 @@
 
     ui.eyeAutoDetectButton?.addEventListener("click", () => {
       autoDetectEyeCenters();
+      markActiveCharacterDirty("settings", "eye-auto");
     });
 
     ui.eyeSetupSaveButton?.addEventListener("click", () => {
@@ -14132,12 +14155,18 @@
       await loadAllSettingsFromFile(file);
       ui.allSettingsFileInput.value = "";
     });
-    ui.resetEditKeyButton?.addEventListener("click", () => resetEditKey());
+    ui.resetEditKeyButton?.addEventListener("click", () => {
+      resetEditKey();
+      markActiveCharacterDirty("settings", "warp-reset-key");
+    });
     ui.saveDeformerButton?.addEventListener("click", () => saveDeformers());
-    ui.loadDeformerButton?.addEventListener("click", () => loadSavedDeformers());
+    ui.loadDeformerButton?.addEventListener("click", () => {
+      markActiveCharacterDirtyUnlessUnchanged(loadSavedDeformers(), "warp-load");
+    });
     ui.resetAllDeformersButton?.addEventListener("click", () => {
       deformers = createDefaultDeformers();
       setEditStatus("全デフォーマを初期化しました。");
+      markActiveCharacterDirty("settings", "warp-reset-all");
     });
 
   }
@@ -14151,6 +14180,9 @@
       if (isFaceTrackingActive()) faceTracker.requestCalibration();
     });
 
+    // マウス追従・待機ゆれは、キャラごとではなく、この画面の間だけの共通の切り替え
+    // （captureGlobalRuntimeSettings で、キャラを切り替えても今の値のまま。起動し直すと既定の値に戻る）。
+    // キャラに保存しても使われないので、未保存の印は付けない。
     ui.mouseFollowButton?.addEventListener("click", () => {
       state.mouseFollowEnabled = !state.mouseFollowEnabled;
       if (!state.mouseFollowEnabled && !isFaceTrackingActive()) {
@@ -14328,7 +14360,7 @@
     });
     const restoreSnapshotButton = document.querySelector("#restoreSnapshotButton");
     restoreSnapshotButton?.addEventListener("click", () => {
-      restoreAdjustSnapshot();
+      markActiveCharacterDirtyUnlessUnchanged(restoreAdjustSnapshot(), "restore-snapshot");
     });
   }
 
