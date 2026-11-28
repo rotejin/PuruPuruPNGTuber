@@ -4,6 +4,10 @@ import { readFileSync } from "node:fs";
 import vm from "node:vm";
 
 const source = readFileSync(new URL("../app.js", import.meta.url), "utf8");
+const standaloneSource = readFileSync(
+  new URL("../standalone_drawing_avatar_export/standalone-drawing-avatar.js", import.meta.url),
+  "utf8"
+);
 
 function findBlockEnd(text, openIndex) {
   let depth = 0;
@@ -111,20 +115,20 @@ function findStatementEnd(text, startIndex) {
   throw new Error("Could not find statement end");
 }
 
-function extractFunction(signature) {
-  const start = source.indexOf(signature);
+function extractFunction(signature, text = source) {
+  const start = text.indexOf(signature);
   if (start < 0) throw new Error(`Missing function: ${signature}`);
-  const open = source.indexOf("{", start);
-  const end = findBlockEnd(source, open);
-  return source.slice(start, end + 1);
+  const open = text.indexOf("{", start);
+  const end = findBlockEnd(text, open);
+  return text.slice(start, end + 1);
 }
 
-function extractConst(name) {
+function extractConst(name, text = source) {
   const marker = `const ${name} =`;
-  const start = source.indexOf(marker);
+  const start = text.indexOf(marker);
   if (start < 0) throw new Error(`Missing const: ${name}`);
-  const end = findStatementEnd(source, start);
-  return source.slice(start, end + 1);
+  const end = findStatementEnd(text, start);
+  return text.slice(start, end + 1);
 }
 
 const definitions = [
@@ -563,5 +567,89 @@ await vm.runInNewContext(characterSafetyProgram, {
   assert,
   console: { warn() {}, error() {}, log() {} },
 });
+
+// 単体お絵描き版: 保存できた物は、必ず読み込める（保存と読み込みで同じ決まりを使う）。
+const standaloneDefinitions = [
+  "MAX_ITEMS",
+  "MAX_IMPORTED_IMAGES_PER_LAYER",
+  "MAX_PROJECT_FILE_SIZE",
+  "MAX_PROJECT_DATA_URL_SIZE",
+  "PNG_DATA_URL_PREFIX",
+  "FORBIDDEN_JSON_KEYS",
+  "MAX_PROJECT_JSON_DEPTH",
+  "MAX_PROJECT_KEYS_PER_OBJECT",
+  "MAX_PROJECT_ARRAY_LENGTH",
+  "MAX_PROJECT_STRING_LENGTH",
+  "MAX_PROJECT_NODE_COUNT",
+  "FIXED",
+  "MAX_PROJECT_LAYERS",
+  "MAX_LOADABLE_IMAGES_PER_LAYER",
+  "MAX_LOADABLE_IMAGES_TOTAL",
+].map((name) => extractConst(name, standaloneSource)).concat([
+  "function sanitizeProjectJson(",
+  "function rawImportedImages(",
+  "function projectImageLimitError(",
+  "function importedImageLimitMessage(",
+  "function formatMegabytes(",
+  "function projectSaveError(",
+].map((signature) => extractFunction(signature, standaloneSource))).join("\n\n");
+
+const standaloneProgram = `
+${standaloneDefinitions}
+
+function layer(imageCount, extra = {}) {
+  return {
+    id: 1,
+    kind: "fixed",
+    canvas: PNG_DATA_URL_PREFIX + "iVBORw0KGgo",
+    importedImages: Array.from({ length: imageCount }, (_, i) => ({ id: i + 1, src: PNG_DATA_URL_PREFIX + "iVBORw0KGgo", name: "a.png" })),
+    ...extra,
+  };
+}
+function project(layers) {
+  return { format: "standalone-drawing-avatar-project", version: 2, layers };
+}
+function loadable(p, byteSize) {
+  // 読み込み（loadProject → sanitizeProjectJson → restore）と同じ順で確かめる。
+  if (byteSize > MAX_PROJECT_FILE_SIZE) return false;
+  try { sanitizeProjectJson(JSON.parse(JSON.stringify(p))); } catch { return false; }
+  return projectImageLimitError(p) === "";
+}
+
+// 3,145,711〜3,145,728 バイトの PNG は Data URL で 4,194,304 文字を超える。PNG の Data URL は別の上限で受け付ける。
+const nearLimitPngUrl = PNG_DATA_URL_PREFIX + "A".repeat(4 * Math.ceil(3_145_728 / 3));
+assert.ok(nearLimitPngUrl.length > MAX_PROJECT_STRING_LENGTH);
+sanitizeProjectJson({ canvas: nearLimitPngUrl });
+assert.throws(() => sanitizeProjectJson({ name: "x".repeat(MAX_PROJECT_STRING_LENGTH + 1) }), /文字列が大きすぎ/);
+assert.throws(() => sanitizeProjectJson({ src: PNG_DATA_URL_PREFIX + "A".repeat(MAX_PROJECT_DATA_URL_SIZE) }), /文字列が大きすぎ/);
+
+// 取り込みは 1 レイヤー 16 枚まで（選んだ全部を足すと超える時は、何も足さずに知らせる）。
+assert.equal(importedImageLimitMessage(0, MAX_IMPORTED_IMAGES_PER_LAYER), "");
+assert.match(importedImageLimitMessage(0, MAX_IMPORTED_IMAGES_PER_LAYER + 1), /16枚まで/);
+assert.match(importedImageLimitMessage(10, 7), /このレイヤーは10枚、選んだのは7枚/);
+
+// 以前のバージョンで保存した、1 レイヤーに 17 枚以上あるファイルも読める（1 レイヤー 64 枚・全体 256 枚まで）。
+assert.equal(projectImageLimitError(project([layer(17)])), "");
+assert.equal(projectImageLimitError(project([layer(MAX_LOADABLE_IMAGES_PER_LAYER)])), "");
+assert.match(projectImageLimitError(project([layer(MAX_LOADABLE_IMAGES_PER_LAYER + 1)])), /64枚まで/);
+assert.match(projectImageLimitError(project(Array.from({ length: 5 }, () => layer(60)))), /全体で最大256枚/);
+assert.match(projectImageLimitError(project(Array.from({ length: MAX_PROJECT_LAYERS + 1 }, () => layer(0)))), /レイヤー数/);
+assert.equal(projectImageLimitError(project([{ imported: { src: PNG_DATA_URL_PREFIX } }])), "");
+
+// 保存の前の確認: 通る物は読み込みでも通り、通らない物は保存しない。
+const ok = project([layer(17), layer(3, { canvas: nearLimitPngUrl })]);
+assert.equal(projectSaveError(ok, 1024), "");
+assert.ok(loadable(ok, 1024));
+assert.match(projectSaveError(ok, MAX_PROJECT_FILE_SIZE + 1), /大きすぎます（64\\.0MB。上限は64\\.0MB）/);
+assert.ok(!loadable(ok, MAX_PROJECT_FILE_SIZE + 1));
+const tooMany = project([layer(MAX_LOADABLE_IMAGES_PER_LAYER + 1)]);
+assert.match(projectSaveError(tooMany, 1024), /64枚まで/);
+assert.ok(!loadable(tooMany, 1024));
+const longName = project([layer(1, { label: "x".repeat(MAX_PROJECT_STRING_LENGTH + 1) })]);
+assert.match(projectSaveError(longName, 1024), /文字列が大きすぎ/);
+assert.ok(!loadable(longName, 1024));
+`;
+
+vm.runInNewContext(standaloneProgram, { assert });
 
 

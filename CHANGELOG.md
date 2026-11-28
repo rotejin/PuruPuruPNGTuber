@@ -9,8 +9,9 @@ All notable changes to PuruPuru PNGTuber will be documented here.
 
 - お絵描きキャラの「書き直し」を開いたまま別のキャラに切り替えてから反映すると、書き直したキャラの動きの設定が、その時に表示していたキャラの設定で置き換わっていた。表示していたキャラのまだ保存されていない変更も消えていた。今は、反映するときに書き直しのキャラへ切り替えてから更新する（切り替えの前に、表示していたキャラの変更を保存する）。切り替えられない時は反映しない。
 - 同梱の「キャラ2」を自動で登録するとき、条件によっては、利用者が作ったキャラ（コピーや読み込んだキャラなど）をキャラ2で上書きしていた。今は「キャラ3」と同じく、新しいキャラとして足すだけで、既存のキャラは置き換えない。
+- 単体お絵描き版で、エラーなく保存できたプロジェクトJSONが、後から読み込めないことがあった（1レイヤーに17枚以上のPNG・合計16MB超・3MB近いPNG）。保存の前に読み込みと同じ決まりで確かめ、読めない物は保存せずに知らせる（未保存のまま残る）。読み込みの上限を広げ（1レイヤー64枚・64MBまで、3MB近いPNGも可）、以前に保存したファイルも開けるようにした。PNGの取り込みは今まで通り1レイヤー16枚までで、超える時は取り込まずに知らせる。
 
-Re-editing a drawn character, switching to another character, and then applying the edit replaced the drawn character's motion settings with those of the character on screen, and lost that character's unsaved changes. Applying now switches back to the drawn character first (saving the current character's changes before the switch), and does nothing if the switch fails. Seeding the bundled "キャラ2" could overwrite one of the user's own characters (a copy, an imported character, and so on); it is now always added as a new character, like "キャラ3".
+Re-editing a drawn character, switching to another character, and then applying the edit replaced the drawn character's motion settings with those of the character on screen, and lost that character's unsaved changes. Applying now switches back to the drawn character first (saving the current character's changes before the switch), and does nothing if the switch fails. Seeding the bundled "キャラ2" could overwrite one of the user's own characters (a copy, an imported character, and so on); it is now always added as a new character, like "キャラ3". In the standalone drawing tool, a project JSON that saved without errors could fail to load later (17 or more PNGs in one layer, more than 16 MB in total, or a PNG close to 3 MB). Saving now checks the project with the same rules as loading and, if it would not load, refuses and keeps the unsaved state; loading accepts up to 64 PNGs per layer and 64 MB, so files saved by earlier versions open again. Importing is still limited to 16 PNGs per layer.
 
 ### その他 / Other
 
