@@ -750,7 +750,6 @@ vm.runInNewContext(eyeEstimateProgram, { assert, Uint8ClampedArray, Float32Array
 const obsQueueProgram = `
 let OBS_MODE = true;
 let obsAppliedSnapshotCreatedAt = "";
-let obsConfigEventReceived = false;
 const MAX_OBS_SNAPSHOT_DATA_URL_SIZE = 1e9;
 let openGate = null;
 let obsApplyChain = new Promise((resolve) => { openGate = resolve; }).then(() => false);
@@ -767,9 +766,8 @@ async function applyObsSnapshot(snapshot) {
 }
 function applyObsPresetConfig(config) { preset = config.preset; }
 function setObsStatus() {}
-let obsOrderedEventCount = 0;
-function snapshotEvent(createdAt) { obsOrderedEventCount += 1; return requestObsSnapshotLoad(createdAt); }
-function configEvent(value) { obsOrderedEventCount += 1; obsConfigEventReceived = true; return enqueueObsApply(() => applyObsPresetConfig({ preset: value })); }
+function snapshotEvent(createdAt) { return requestObsSnapshotLoad(createdAt); }
+function configEvent(value) { return enqueueObsApply(() => applyObsPresetConfig({ preset: value })); }
 ${extractFunction("function enqueueObsApply(")}
 ${extractFunction("function requestObsSnapshotLoad(")}
 ${extractFunction("async function loadObsSnapshotIfAvailable(")}
@@ -801,25 +799,31 @@ ${extractFunction("async function loadObsSnapshotIfAvailable(")}
   assert.equal(preset, "e");
   assert.deepEqual(applied, ["B", "E"]);
 
-  // 4. 起動時の読み込み（待っている物が無い）が列に入った後に「プリセット f → さらに新しいスナップショット G」が届く。
-  //    起動時の読み込みが最新（G）を先に当てると、その後の f が G のプリセットを上書きしていた。
+  // 4. 起動時は別に取りに行かない。つながった直後に送り直されたイベントだけを、届いた順に当てる。
   obsAppliedSnapshotCreatedAt = "";
   applied.length = 0;
   serverSnapshot = { type: "purupuru-obs-snapshot", createdAt: "G", preset: "g" };
-  requestObsSnapshotLoad("", { onlyIfNothingApplied: true });
   configEvent("f");
   snapshotEvent("G");
+  configEvent("h");
   await obsApplyChain;
-  assert.equal(preset, "g");
+  assert.equal(preset, "h");
   assert.deepEqual(applied, ["G"]);
 
-  // 5. 何も届かない時は、起動時の読み込みで当てる。
+  // 5. スナップショットを当てている間（画像の読み込み中）に「プリセット i → さらに新しいスナップショット J」が届いても、
+  //    届いた順に当たり、最後は J になる。
   obsAppliedSnapshotCreatedAt = "";
   applied.length = 0;
-  serverSnapshot = { type: "purupuru-obs-snapshot", createdAt: "H", preset: "h" };
-  await requestObsSnapshotLoad("", { onlyIfNothingApplied: true });
-  assert.equal(preset, "h");
-  assert.deepEqual(applied, ["H"]);
+  serverSnapshot = { type: "purupuru-obs-snapshot", createdAt: "K", preset: "k" };
+  snapshotEvent("K");
+  await new Promise((resolve) => setTimeout(resolve, 1));
+  configEvent("i");
+  serverSnapshot = { type: "purupuru-obs-snapshot", createdAt: "J", preset: "j" };
+  snapshotEvent("J");
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  await obsApplyChain;
+  assert.equal(preset, "j");
+  assert.deepEqual(applied, ["K", "J"]);
 })();
 `;
 

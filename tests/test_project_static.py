@@ -874,21 +874,18 @@ class ProjectStaticTests(unittest.TestCase):
         self.assertIn("if (applied) obsAppliedSnapshotCreatedAt = createdAt;", load_body)
         # 待っていた物より新しいスナップショットは、自分のイベントの番で当てる（間のプリセットの後）。
         self.assertIn("if (expectedCreatedAt && createdAt !== expectedCreatedAt) return false;", load_body)
-        # 起動時の読み込みは、列に入った後に snapshot・config のイベントが届いていたら当てない。
-        self.assertIn("if (orderedEventCountAtRequest !== null && orderedEventCountAtRequest !== obsOrderedEventCount) return false;", load_body)
-        self.assertEqual(connect_body.count("obsOrderedEventCount += 1;"), 2)
-        self.assertIn("return loadObsSnapshotIfAvailable(expectedCreatedAt, onlyIfNothingApplied ? orderedEventCountAtRequest : null);", self.js_function_body(app, "function requestObsSnapshotLoad("))
-        # 起動の読み込み（既定のキャラ）が終わってから、プリセット → スナップショットの順に当てる。
-        ready = app.index("resolveObsSnapshotLoadsReady?.();")
-        startup_config = app.index("enqueueObsApply(() => (obsConfigEventReceived ? true : loadObsConfigIfAvailable()))")
-        startup_snapshot = app.index('requestObsSnapshotLoad("", { onlyIfNothingApplied: true })')
-        self.assertLess(ready, startup_config)
-        self.assertLess(startup_config, startup_snapshot)
-        self.assertIn("if (onlyIfNothingApplied && obsAppliedSnapshotCreatedAt) return true;", request_body)
+        self.assertIn("return loadObsSnapshotIfAvailable(expectedCreatedAt);", request_body)
         self.assertIn("return enqueueObsApply(() => {", request_body)
         # SSE の config も同じ列に並べ、読み込み中のスナップショットの後に当てる（古いスナップショットが新しいプリセットを上書きしない）。
         self.assertIn("void enqueueObsApply(() => applyObsPresetConfig(config, { announce: true }));", connect_body)
         self.assertNotIn("applyObsPresetConfig(sanitizeImportedJsonValue(JSON.parse(event.data))", connect_body)
+        # 起動時は、イベントと関係なく最新を取りに行かない（順番が崩れるため）。つながった直後にサーバーが送り直すイベントで当てる。
+        self.assertNotIn("loadObsConfigIfAvailable", app)
+        self.assertEqual(app.count("requestObsSnapshotLoad("), 2)  # 定義と、SSE の snapshot の 1 か所だけ（起動時には呼ばない）
+        startup_body = app[app.index("  loadAssets()\n    .then(async () => {"):]
+        startup_body = startup_body[: startup_body.index("  connectObsEventSource();")]
+        self.assertIn("resolveObsSnapshotLoadsReady?.();", startup_body)
+        self.assertNotIn("requestObsSnapshotLoad", startup_body)
 
     def test_obs_hub_timeout_sends_no_event(self) -> None:
         # 以前は、サーバーの再起動の後に大きい番号で再接続して 10 秒何も無いと、空の input を返していた。
