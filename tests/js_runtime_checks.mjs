@@ -385,4 +385,183 @@ await vm.runInNewContext(testProgram, {
   btoa: (value) => Buffer.from(value, "binary").toString("base64"),
 });
 
+// キャラを取り違えて上書きしないこと（同梱キャラ2の自動登録・お絵描きの書き直し）。
+// IndexedDB と画面の処理は、ここで差し替えた小さな物で代用する。
+const characterSafetyDefinitions = [
+  extractConst("DEMO_AVATAR02_SOURCE_KIND"),
+  extractConst("DEMO_AVATAR02_SETTINGS_URL"),
+  extractConst("DRAWN_AVATAR_SOURCE_KIND"),
+  extractFunction("async function ensureDemoAvatar02CharacterProfile("),
+  extractFunction("function drawingAvatarEditTargetIsOtherCharacter("),
+  extractFunction("function drawingAvatarEditTargetName("),
+  extractFunction("async function updateDrawnAvatarCharacterProfileFromSession("),
+  extractFunction("async function finishDrawingAvatarCreation("),
+].join("\n\n");
+
+const characterSafetyProgram = `
+${characterSafetyDefinitions}
+
+// IndexedDB が返すのと同じく、保存した物の写しを返す（この中の JSON で写すので、比べる時に型が合う）。
+function copyRecord(record) { return JSON.parse(JSON.stringify(record)); }
+
+const DEMO_AVATAR02_ASSETS = {};
+let deletedAutoSourceKinds = new Set();
+let profilesById = new Map();
+let characterProfilesCache = [];
+let activeCharacterId = null;
+let liveSettingsOwner = null;
+let events = [];
+let builtSeedOptions = [];
+let switchShouldFail = false;
+let nextSeedId = 0;
+
+function resetCharacters(records, activeId) {
+  profilesById = new Map(records.map((record) => [record.id, copyRecord(record)]));
+  characterProfilesCache = records.map((record) => ({ id: record.id, name: record.name }));
+  activeCharacterId = activeId;
+  liveSettingsOwner = activeId;
+  events = [];
+  builtSeedOptions = [];
+  switchShouldFail = false;
+}
+
+function autoCharacterSourceWasDeleted(kind) { return deletedAutoSourceKinds.has(kind); }
+async function listCharacterProfiles() { return [...profilesById.values()].map((record) => copyRecord(record)); }
+function managedDemoAvatarSourceKindForProfile(record) {
+  return record?.source?.kind === DEMO_AVATAR02_SOURCE_KIND ? DEMO_AVATAR02_SOURCE_KIND : "";
+}
+async function buildCharacterProfileRecordFromAssetMap(options) {
+  builtSeedOptions.push(options);
+  nextSeedId += 1;
+  return { id: options.replaceId || "seed-" + nextSeedId, name: options.name, source: { kind: options.sourceKind } };
+}
+async function getCharacterProfile(id) { return profilesById.has(id) ? copyRecord(profilesById.get(id)) : null; }
+async function putCharacterProfile(record) { events.push("put:" + record.id); profilesById.set(record.id, copyRecord(record)); }
+
+// 画面の状態（今のキャラの設定）を、liveSettingsOwner で表す。
+async function switchCharacterProfile(nextId) {
+  events.push("switch:" + nextId);
+  if (switchShouldFail || !profilesById.has(nextId)) return false;
+  events.push("flush:" + activeCharacterId);
+  activeCharacterId = nextId;
+  liveSettingsOwner = nextId;
+  return true;
+}
+async function applyCharacterProfileRecord(record) { liveSettingsOwner = record.id; }
+function buildDrawnAvatarSettingsPayloadForUpdate() { return { from: liveSettingsOwner }; }
+function validateAvatarImageSetDimensions() { return { w: 1024, h: 1536 }; }
+function collectItemImageBlobsFromSettingsPayload() { return {}; }
+async function avatarImageBlobsFromLoadedImages() { return {}; }
+async function buildAvatarCompositeThumbnailDataUrl() { return ""; }
+function rememberActiveCharacterId() {}
+let characterDirty = {};
+function updateCharacterSaveStatus() {}
+async function updateCharacterSwitcherUi() {}
+
+let drawingAvatarSession = null;
+let drawingAvatarStroke = null;
+let drawingAvatarFinishing = false;
+let characterLibraryReady = true;
+let drawingAvatarStatus = "";
+const ui = { drawingAvatarPanel: { hidden: false } };
+function prepareDrawingAvatarFinishInteractionState() {}
+function canSwitchCharacterNow() { return true; }
+function updateDrawingAvatarUi() {}
+function setDrawingAvatarStatus(text) { drawingAvatarStatus = text; }
+async function buildDrawnAvatarImages() { return {}; }
+async function buildDrawnAvatarItemLayerDrafts() { return []; }
+async function serializeDrawingAvatarSession() { return { layers: "drawn" }; }
+async function buildDrawnAvatarCharacterProfileRecord() { throw new Error("新規作成の経路は使わない"); }
+function restoreDrawingAvatarFocus() {}
+function setEditStatus() {}
+function startCharacterWizard() {}
+
+const drawnA = { id: "A", name: "お絵描きA", source: { kind: DRAWN_AVATAR_SOURCE_KIND }, settingsPayload: { from: "A" } };
+const otherB = { id: "B", name: "キャラB", source: { kind: "purupuru" }, settingsPayload: { from: "B" } };
+
+(async () => {
+// 同梱キャラ2の自動登録は、利用者のキャラ（コピー・読み込んだキャラ）を置き換えず、新しく足す。
+const seededBase = [
+  { id: "main", name: "キャラ1", source: { kind: "default" } },
+  { id: "copy", name: "キャラ1のコピー", source: { kind: "duplicate" } },
+  { id: "mine", name: "マイキャラ", source: { kind: "purupuru" } },
+];
+resetCharacters(seededBase, "mine");
+assert.equal(await ensureDemoAvatar02CharacterProfile(), true);
+assert.equal(profilesById.size, 4);
+for (const record of seededBase) assert.deepEqual(profilesById.get(record.id), record);
+assert.equal(builtSeedOptions.length, 1);
+assert.ok(!builtSeedOptions[0].replaceId, "キャラ2の登録で既存のキャラを置き換えない");
+assert.equal(activeCharacterId, "mine");
+
+// すでにある時・消した記録がある時は、何もしない。
+resetCharacters([...seededBase, { id: "seed", name: "キャラ2", source: { kind: DEMO_AVATAR02_SOURCE_KIND } }], "main");
+assert.equal(await ensureDemoAvatar02CharacterProfile(), false);
+assert.equal(builtSeedOptions.length, 0);
+resetCharacters(seededBase, "main");
+deletedAutoSourceKinds = new Set([DEMO_AVATAR02_SOURCE_KIND]);
+assert.equal(await ensureDemoAvatar02CharacterProfile(), false);
+assert.equal(profilesById.size, 3);
+deletedAutoSourceKinds = new Set();
+
+// 書き直しの相手が今のキャラと違う時は、先に相手へ切り替えてから、相手の設定で更新する。
+resetCharacters([drawnA, otherB], "B");
+drawingAvatarSession = { mode: "edit", targetCharacterId: "A" };
+assert.equal(drawingAvatarEditTargetIsOtherCharacter(drawingAvatarSession), true);
+assert.equal(drawingAvatarEditTargetName(drawingAvatarSession), "お絵描きA");
+assert.equal(await finishDrawingAvatarCreation(), true);
+assert.deepEqual(events, ["switch:A", "flush:B", "put:A"]);
+assert.deepEqual(profilesById.get("A").settingsPayload, { from: "A" });
+assert.deepEqual(profilesById.get("A").source.drawingAvatarDraft, { layers: "drawn" });
+assert.deepEqual(profilesById.get("B"), otherB);
+assert.equal(activeCharacterId, "A");
+assert.equal(drawingAvatarSession, null);
+
+// 切り替えられない時は、どちらのキャラも書き換えず、描いた内容も残す。
+resetCharacters([drawnA, otherB], "B");
+switchShouldFail = true;
+const keptSession = { mode: "edit", targetCharacterId: "A" };
+drawingAvatarSession = keptSession;
+assert.equal(await finishDrawingAvatarCreation(), false);
+assert.deepEqual(events, ["switch:A"]);
+assert.deepEqual(profilesById.get("A"), drawnA);
+assert.deepEqual(profilesById.get("B"), otherB);
+assert.equal(drawingAvatarSession, keptSession);
+assert.match(drawingAvatarStatus, /反映していません/);
+
+// 相手が今のキャラなら、切り替えずにそのまま更新する。
+resetCharacters([drawnA, otherB], "A");
+drawingAvatarSession = { mode: "edit", targetCharacterId: "A" };
+assert.equal(drawingAvatarEditTargetIsOtherCharacter(drawingAvatarSession), false);
+assert.equal(await finishDrawingAvatarCreation(), true);
+assert.deepEqual(events, ["put:A"]);
+assert.deepEqual(profilesById.get("A").settingsPayload, { from: "A" });
+
+// 更新する関数は、相手が今のキャラでなければ書き込まない。
+resetCharacters([drawnA, otherB], "B");
+await expectReject(
+  () => updateDrawnAvatarCharacterProfileFromSession({ mode: "edit", targetCharacterId: "A" }, {}, [], null),
+  /切り替えてから/
+);
+assert.deepEqual(events, []);
+assert.deepEqual(profilesById.get("A"), drawnA);
+})();
+
+async function expectReject(fn, pattern) {
+  let thrown = null;
+  try {
+    await fn();
+  } catch (error) {
+    thrown = error;
+  }
+  assert.ok(thrown, "Expected promise to reject");
+  if (pattern) assert.match(String(thrown.message), pattern);
+}
+`;
+
+await vm.runInNewContext(characterSafetyProgram, {
+  assert,
+  console: { warn() {}, error() {}, log() {} },
+});
+
 
