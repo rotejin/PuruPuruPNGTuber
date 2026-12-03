@@ -67,13 +67,24 @@ class ProjectStaticTests(unittest.TestCase):
 
     def js_function_body(self, source: str, signature: str) -> str:
         start = source.index(signature)
-        brace = source.index("{", start)
+        # 引数の分割代入（({ reason = "" } = {})）の { を本体と取り違えないよう、引数の ) の後から本体を探す。
+        params_open = source.find("(", start)
+        first_brace = source.index("{", start)
+        body_search_from = start
+        if 0 <= params_open < first_brace:
+            body_search_from = self.js_matching_index(source, params_open, "(", ")")
+        brace = source.index("{", body_search_from)
+        close = self.js_matching_index(source, brace, "{", "}")
+        return source[brace + 1:close]
+
+    def js_matching_index(self, source: str, open_index: int, open_char: str, close_char: str) -> int:
+        # open_index の括弧に対応する閉じ括弧の位置を返す（文字列・コメントの中は飛ばす）。
         depth = 0
         quote: str | None = None
         escaped = False
         line_comment = False
         block_comment = False
-        for index in range(brace, len(source)):
+        for index in range(open_index, len(source)):
             char = source[index]
             nxt = source[index + 1] if index + 1 < len(source) else ""
 
@@ -103,14 +114,14 @@ class ProjectStaticTests(unittest.TestCase):
             if char in {'"', "'", "`"}:
                 quote = char
                 continue
-            if char == "{":
+            if char == open_char:
                 depth += 1
                 continue
-            if char == "}":
+            if char == close_char:
                 depth -= 1
                 if depth == 0:
-                    return source[brace + 1:index]
-        self.fail(f"Could not extract JS function body: {signature}")
+                    return index
+        self.fail(f"Could not find the matching {close_char} at {open_index}")
 
     def png_size(self, path: Path) -> tuple[int, int]:
         with path.open("rb") as file:
@@ -1371,9 +1382,71 @@ class ProjectStaticTests(unittest.TestCase):
         self.assertIn("return false;", restore_body)
         self.assertIn("return true;", restore_body)
         # .purupuru のサムネイルは、読み込みの上限に収まる縮小版にする。
+        # ステージは、最初に待つ前に写し取る（待った後に撮ると、途中で切り替えた先のキャラが写る）。
         package_body = self.js_function_body(app, "async function buildPuruPuruPackagePayload(")
-        self.assertIn("await captureCharacterThumbnailDataUrl()", package_body)
+        self.assertIn("captureCharacterThumbnailDataUrl()", package_body)
+        self.assertLess(package_body.index("captureCharacterThumbnailDataUrl()"), package_body.index("await "))
+        self.assertIn("await thumbnailPromise", package_body)
         self.assertNotIn("canvas.toBlob(", package_body)
+
+    def test_hidden_editor_keeps_sending_obs_input(self) -> None:
+        app = self.read_text("app.js")
+        html = self.read_text("index.html")
+        server = self.read_text("scripts/run_local_server.py")
+        # 非表示の間は rAF が止まる。入力（向き・追従・声）と送信を描画から切り出し、Worker のタイマーで回す。
+        tick_body = self.js_function_body(app, "function tick(")
+        self.assertIn("advanceInputFrame(timestamp, delta);", tick_body)
+        self.assertNotIn("publishObsInput(", tick_body)
+        self.assertLess(tick_body.index("render();\n        return;"), tick_body.index("advanceInputFrame(timestamp, delta);"))
+        input_body = self.js_function_body(app, "function advanceInputFrame(")
+        for fragment in ["updateIdleMotionTarget(timestamp)", "updateVoice(timestamp, delta)", "publishObsInput(timestamp)"]:
+            self.assertIn(fragment, input_body)
+        # 表示の切り替わり・OBS 連携の切り替え・ページの終了と復帰で、止め忘れ・始め忘れがないこと。
+        self.assertIn("syncHiddenInputPump();", self.js_function_body(app, "function resetFrameTimingOnResume("))
+        self.assertIn("syncHiddenInputPump();", self.js_function_body(app, "function setObsPublishEnabled("))
+        self.assertIn("syncHiddenInputPump();", self.js_function_body(app, "function restoreGlobalRuntimeSettings("))
+        self.assertIn("syncHiddenInputPump();", self.js_function_body(app, "function restoreResourcesAfterPageShow("))
+        self.assertIn("stopHiddenInputPump();", self.js_function_body(app, "function shutdownResources("))
+        # 顔の検出も rAF で回るため、1 回分を非表示の間に呼べるようにする。
+        self.assertIn("detectStep();", self.js_function_body(app, "function detectLoop("))
+        self.assertIn("detectOnce: detectStep,", app)
+        self.assertIn("faceTracker?.detectOnce?.();", self.js_function_body(app, "function hiddenInputPumpTick("))
+        # Blob URL の Worker を使うため、CSP（ページとサーバーの両方）で blob: の Worker を許す。
+        meta_match = re.search(r'http-equiv="Content-Security-Policy"\s+content="([^"]+)"', html, re.S)
+        self.assertIsNotNone(meta_match)
+        self.assertEqual(self.csp_directive_map(meta_match.group(1))["worker-src"], "worker-src 'self' blob:")
+        server_csp = self.python_string_constant(server, "CONTENT_SECURITY_POLICY")
+        self.assertEqual(self.csp_directive_map(server_csp)["worker-src"], "worker-src 'self' blob:")
+
+    def test_character_replace_and_export_wait_for_library(self) -> None:
+        app = self.read_text("app.js")
+        # キャラ管理の準備が終わるまで（成功でも失敗でも、素材を読めなかった時も）置き換え・書き出しを断る。
+        init_body = self.js_function_body(app, "async function initializeCharacterLibraryAfterAssetsReady(")
+        self.assertIn("} finally {", init_body)
+        self.assertIn("characterLibraryInitPending = false;", init_body[init_body.index("} finally {"):])
+        startup = app[app.rindex("  loadAssets()"):]
+        self.assertIn("characterLibraryInitPending = false;", startup[startup.index(".catch((error) => {"):])
+        # 置き換えのボタンは、確認を出す前に断る（読み込みの関数の中でも、もう一度確かめる）。
+        button_start = app.index('ui.loadPuruPuruButton?.addEventListener("click"')
+        button_handler = app[button_start:app.index("loadAllSettings();", button_start)]
+        self.assertLess(button_handler.index("characterRuntimeBusyReason()"), button_handler.index("window.confirm("))
+        for signature in [
+            "async function loadPuruPuruPackageFromFile(",
+            "async function savePuruPuruPackage(",
+            "async function pushObsSnapshot(",
+        ]:
+            self.assertIn("characterRuntimeBusyReason()", self.js_function_body(app, signature), signature)
+        # 読み込みの間に来た自動保存は保存せずに戻るので、読み込みが終わったら（失敗でも）かけ直す。
+        load_body = self.js_function_body(app, "async function loadPuruPuruPackageFromFile(")
+        load_finally = load_body[load_body.index("} finally {"):]
+        self.assertLess(
+            load_finally.index("characterPackageLoadActive = false;"),
+            load_finally.index('if (activeCharacterHasPendingSave()) scheduleActiveCharacterAutosave("purupuru-load-finished");'),
+        )
+        # 切り替えは、今のキャラを保存できた時だけ進める。
+        switch_body = self.js_function_body(app, "async function switchCharacterProfile(")
+        self.assertIn("if (previousId && !saved) {", switch_body)
+        self.assertLess(switch_body.index("if (previousId && !saved) {"), switch_body.index("applyCharacterProfileRecord(nextRecord"))
 
     def test_drawing_avatar_feature_is_wired(self) -> None:
         html = self.read_text("index.html")

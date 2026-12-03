@@ -925,6 +925,15 @@
   let characterProfilesCache = [];
   let characterAutosaveTimer = null;
   let characterAutosavePromise = Promise.resolve();
+  // 最後の保存の失敗の理由と、最後に切り替えられなかった理由（案内の文に使う）。
+  let characterSaveFailureMessage = "";
+  let characterSwitchFailureMessage = "";
+  // .purupuru で置き換えたキャラの新しい由来（source）。置き換えた画像と同じ書き込みで保存する。
+  let pendingCharacterSourceUpdate = null;
+  // .purupuru の置き換えの読み込み中か。読み込みの間は、切り替え・追加・複製・削除・書き出しを止める。
+  let characterPackageLoadActive = false;
+  // キャラ管理の準備（起動時に保存済みのキャラを当てる）が終わるまでは true。
+  let characterLibraryInitPending = true;
   let characterProfileMutationPromise = Promise.resolve();
   let characterStorageWarningShown = false;
   let characterDirty = {
@@ -2009,31 +2018,38 @@
       avatar: { ...AVATAR_PACKAGE_ASSETS },
     };
 
-    for (const [key, path] of Object.entries(AVATAR_PACKAGE_ASSETS)) {
-      const image = images[key];
-      if (!image) throw new Error(`キャラ素材が不足しています: ${key}`);
-      validateAvatarImageDimensions(image, key, { w: CROP.w, h: CROP.h });
-      files[path] = await imageToPngU8(image);
-    }
-
+    // 画像・設定・アイテム・サムネイルは、最初に待つ前に、同じ時点の物を写し取る。
+    // 1 枚ずつ待ちながら読むと、途中で切り替え・置き換えが起きた時に、別のキャラの物が混ざった .purupuru になる。
+    const avatarImageSet = snapshotAvatarImageSet();
     const settings = buildAllSettingsPayload({ includeItemImages: false });
     settings.packageVersion = PURUPURU_PACKAGE_VERSION;
     settings.avatarImageSize = { width: CROP.w, height: CROP.h };
+    const itemFiles = Object.create(null);
     settings.itemLayers = itemLayers.map((layer, index) => {
       const serialized = serializeItemLayer(layer, { includeImages: false });
       if (!layer.src) return { ...serialized, file: null };
       const itemFile = `items/item-${layer.id}-${safePackagePathName(layer.name || `item-${index + 1}.png`)}`;
-      files[itemFile] = dataUrlToU8(layer.src);
+      itemFiles[itemFile] = dataUrlToU8(layer.src);
       return { ...serialized, file: itemFile };
     });
+    // キャラ一覧と同じ縮小サムネイル（長辺 512px）にする。ステージをそのまま書き出すと画面の大きさのままで、
+    // 読み込みの時に validateThumbnailU8（長辺 1024px・512KB まで）で捨てられ、一覧が「☆」になっていた。
+    // ステージは、呼んだ時点で（待つ前に）縮小キャンバスへ写される。
+    const thumbnailPromise = captureCharacterThumbnailDataUrl().catch((error) => {
+      console.warn("サムネイルを作れなかったため、サムネイルなしで書き出します。", error);
+      return "";
+    });
+
+    for (const [key, image] of Object.entries(avatarImageSet)) {
+      files[AVATAR_PACKAGE_ASSETS[key]] = await imageToPngU8(image);
+    }
+    Object.assign(files, itemFiles);
 
     files["manifest.json"] = textToU8(JSON.stringify(manifest, null, 2));
     files["settings.json"] = textToU8(JSON.stringify(settings, null, 2));
 
-    // キャラ一覧と同じ縮小サムネイル（長辺 512px）にする。ステージをそのまま書き出すと画面の大きさのままで、
-    // 読み込みの時に validateThumbnailU8（長辺 1024px・512KB まで）で捨てられ、一覧が「☆」になっていた。
+    const thumbnailDataUrl = await thumbnailPromise;
     try {
-      const thumbnailDataUrl = await captureCharacterThumbnailDataUrl();
       if (thumbnailDataUrl) files["thumbnail.png"] = dataUrlToU8(thumbnailDataUrl);
     } catch (error) {
       console.warn("サムネイルを作れなかったため、サムネイルなしで書き出します。", error);
@@ -2047,6 +2063,11 @@
   }
 
   async function savePuruPuruPackage() {
+    const busyReason = characterRuntimeBusyReason();
+    if (busyReason) {
+      setEditStatus(busyReason);
+      return false;
+    }
     try {
       const zipU8 = await buildPuruPuruPackagePayload();
       const blob = new Blob([zipU8], { type: "application/vnd.purupuru.avatar+zip" });
@@ -2179,20 +2200,67 @@
     }
   }
 
+  // 置き換えたキャラは、もう同梱素材のキャラでもお絵描きキャラでもない。由来を「読み込んだキャラ」にして、
+  // 起動時の同梱素材の更新（refreshAssetBackedCharacterProfileAssets）で同梱の画像・設定へ戻されないようにし、
+  // お絵描きの「書き直し」で置き換える前の下絵が開かないようにする。由来は、置き換えた画像と同じ書き込みで保存する。
+  function characterSourceForReplacedPackage(file) {
+    return { kind: "purupuru", fileName: String(file?.name || "") || null };
+  }
+
   async function loadPuruPuruPackageFromFile(file) {
     if (!file) return false;
+    const busyReason = characterRuntimeBusyReason();
+    if (busyReason) {
+      setEditStatus(busyReason);
+      return false;
+    }
+    // 置き換える相手は、読み込みを始めた時のキャラに決める。読み込みの間は切り替え・追加・複製・削除を止める
+    // （止めないと、読み込みの途中で切り替えた先のキャラを置き換えてしまう）。
+    const targetCharacterId = characterLibraryReady ? activeCharacterId : null;
+    characterPackageLoadActive = true;
+    if (targetCharacterId) updateCharacterSwitcherDisabled(true);
     try {
+      const targetRecord = targetCharacterId ? await getCharacterProfile(targetCharacterId).catch(() => null) : null;
       const parsed = await parsePuruPuruPackageBlob(file, file.name);
+      if (targetCharacterId && activeCharacterId !== targetCharacterId) {
+        throw new Error("読み込みの間にキャラが変わったため、置き換えを中止しました。");
+      }
       const ok = await applyParsedPuruPuruPackage(parsed, `.purupuru を読み込みました: ${file.name}`);
       if (ok) {
         tryRememberAllSettingsPayload(buildAllSettingsPayload({ includeItemImages: false }));
+        // TODO: 要確認 - キャラ3専用の前髪の付け根の追従（frontHairRootFollowAmount）は由来で決めているため、
+        // キャラ3の .purupuru で置き換えても外れる（.purupuru から追加したキャラと同じ扱い）。
+        // 追従を設定として .purupuru に持たせるかは、作者の判断を待つ。
+        activeCharacterSourceKind = "purupuru";
+        if (targetCharacterId) {
+          // 同梱のキャラ2・3を置き換えた時は、削除した時と同じく、次の起動で同梱のキャラを足し直さない。
+          rememberDeletedAutoCharacterSourceKind(managedDemoAvatarSourceKindForProfile(targetRecord) || targetRecord?.source?.kind);
+          pendingCharacterSourceUpdate = { characterId: targetCharacterId, source: characterSourceForReplacedPackage(file) };
+        }
         markActiveCharacterDirty("avatarImages", "purupuru-replace");
+        if (targetCharacterId) {
+          await flushActiveCharacterAutosave({
+            reason: "purupuru-replace",
+            forceSettings: true,
+            forceAssets: true,
+            allowDuringPackageLoad: true,
+          });
+        }
       }
       return ok;
     } catch (error) {
       console.warn(".purupuru 読み込みに失敗しました。", error);
       setEditStatus(error instanceof Error ? error.message : ".purupuru 読み込みに失敗しました。");
       return false;
+    } finally {
+      characterPackageLoadActive = false;
+      // 読み込みの間に来た自動保存は、保存せずに戻っている。読み込みに失敗した時（画面は元のまま）や、
+      // 置き換えの保存に失敗した時も、変更を保存しないまま残さないよう、自動保存をかけ直す。
+      if (activeCharacterHasPendingSave()) scheduleActiveCharacterAutosave("purupuru-load-finished");
+      if (targetCharacterId) {
+        updateCharacterSwitcherDisabled(false);
+        await updateCharacterSwitcherUi();
+      }
     }
   }
 
@@ -3125,6 +3193,7 @@
   function setObsPublishEnabled(enabled) {
     obsPublishEnabled = Boolean(enabled);
     syncObsPublishButton();
+    syncHiddenInputPump();
     const preset = currentObsPreset();
     setObsStatus(obsPublishEnabled ? `OBS連携ON: ${preset.label}プリセットで${preset.sendFps}fps上限送信します。` : "OBS連携OFF");
   }
@@ -3381,6 +3450,7 @@
     updateObsUrlPreview();
     obsPublishEnabled = Boolean(runtime.obsPublishEnabled);
     syncObsPublishButton();
+    syncHiddenInputPump();
     if (runtime.section) setSection(runtime.section);
     setDockHidden(Boolean(runtime.dockHidden));
     for (const [key, value] of Object.entries(runtime.stateOverrides || {})) {
@@ -3522,7 +3592,9 @@
     }
     updateCharacterSaveStatus(characterSaveStatusText);
     if (ui.drawingAvatarEditButton) {
-      const canEditDrawn = active?.source?.kind === DRAWN_AVATAR_SOURCE_KIND;
+      // 今のキャラは画面の種別で決める（置き換えの直後は、保存が終わるまで記録の由来が古いことがある）。
+      const activeSourceKind = active && active.id === activeCharacterId ? activeCharacterSourceKind : active?.source?.kind;
+      const canEditDrawn = activeSourceKind === DRAWN_AVATAR_SOURCE_KIND;
       ui.drawingAvatarEditButton.hidden = !canEditDrawn;
       ui.drawingAvatarEditButton.disabled = !canEditDrawn || characterSwitching;
     }
@@ -3628,12 +3700,23 @@
     return stripped;
   }
 
-  async function collectAvatarImageBlobsFromRuntime() {
-    const avatarImageBlobs = {};
+  // 今の画面の画像の組を、待つ前にまとめて写し取る（寸法もここで確かめる）。
+  // 1 枚ずつ待ちながら images を読むと、途中で置き換え・切り替えが起きた時に、別のキャラの画像が混ざる。
+  function snapshotAvatarImageSet() {
+    const imageSet = {};
     for (const key of Object.keys(AVATAR_PACKAGE_ASSETS)) {
       const image = images[key];
       if (!image) throw new Error(`キャラ素材が不足しています: ${key}`);
       validateAvatarImageDimensions(image, key, { w: CROP.w, h: CROP.h });
+      imageSet[key] = image;
+    }
+    return imageSet;
+  }
+
+  async function collectAvatarImageBlobsFromRuntime() {
+    const imageSet = snapshotAvatarImageSet();
+    const avatarImageBlobs = {};
+    for (const [key, image] of Object.entries(imageSet)) {
       avatarImageBlobs[key] = await imageToPngBlob(image);
     }
     return avatarImageBlobs;
@@ -3807,6 +3890,14 @@
   } = {}) {
     if (!imagesReady) throw new Error("キャラ素材の読み込みが完了していません。");
     const now = new Date().toISOString();
+    // 設定・アイテム・画像・サムネイルは、待つ前に同じ時点の物を写し取る。
+    const avatarImageSize = { width: CROP.w, height: CROP.h };
+    const settingsPayload = buildAllSettingsPayload({ includeItemImages: false, includeBaseline: true });
+    const itemImageBlobs = collectItemImageBlobsFromRuntime();
+    const [thumbnailDataUrl, avatarImageBlobs] = await Promise.all([
+      captureCharacterThumbnailDataUrl(),
+      collectAvatarImageBlobsFromRuntime(),
+    ]);
     const record = {
       schemaVersion: 1,
       id,
@@ -3814,11 +3905,11 @@
       createdAt: now,
       updatedAt: now,
       lastUsedAt: now,
-      thumbnailDataUrl: await captureCharacterThumbnailDataUrl(),
-      avatarImageSize: { width: CROP.w, height: CROP.h },
-      settingsPayload: buildAllSettingsPayload({ includeItemImages: false, includeBaseline: true }),
-      avatarImageBlobs: await collectAvatarImageBlobsFromRuntime(),
-      itemImageBlobs: collectItemImageBlobsFromRuntime(),
+      thumbnailDataUrl,
+      avatarImageSize,
+      settingsPayload,
+      avatarImageBlobs,
+      itemImageBlobs,
       cachedPackageBlob: null,
       cachedPackageUpdatedAt: null,
       source,
@@ -4162,32 +4253,48 @@
     }, 1200);
   }
 
+  // 今のキャラに、保存を待っている変更があるか（未保存の印、または置き換えの由来の書き込み待ち）。
+  function activeCharacterHasPendingSave() {
+    if (!characterLibraryReady || !activeCharacterId) return false;
+    if (pendingCharacterSourceUpdate?.characterId === activeCharacterId) return true;
+    return Object.values(characterDirty).some(Boolean);
+  }
+
   async function flushActiveCharacterAutosave({
     reason = "",
     forceSettings = false,
     forceAssets = false,
     allowDuringSwitch = false,
+    allowDuringPackageLoad = false,
   } = {}) {
     if (!activeCharacterId || !characterLibraryReady) return false;
     if (characterSwitching && !allowDuringSwitch) return false;
+    // 置き換えの読み込み中は、画面が読み込み途中の状態のことがある。読み込みの最後にまとめて保存する。
+    if (characterPackageLoadActive && !allowDuringPackageLoad) return false;
     clearTimeout(characterAutosaveTimer);
-    const needsSave = forceSettings || forceAssets || characterDirty.settings || characterDirty.avatarImages || characterDirty.itemImages || characterDirty.thumbnail;
+    const saveCharacterId = activeCharacterId;
+    // 置き換えの由来は、置き換えた画像と同じ書き込みで保存する（別々だと、間で閉じた時に食い違う）。
+    const sourceUpdate = pendingCharacterSourceUpdate?.characterId === saveCharacterId ? pendingCharacterSourceUpdate : null;
+    const needsSave =
+      forceSettings || forceAssets || Boolean(sourceUpdate) ||
+      characterDirty.settings || characterDirty.avatarImages || characterDirty.itemImages || characterDirty.thumbnail;
     if (!needsSave) {
       updateCharacterSaveStatus("保存済み");
       return true;
     }
-    const saveCharacterId = activeCharacterId;
     const dirtyAtStart = { ...characterDirty };
     const revisionAtStart = { ...characterDirtyRevision };
     const savePlan = {
       settings: forceSettings || dirtyAtStart.settings,
-      avatarImages: forceAssets || dirtyAtStart.avatarImages,
+      avatarImages: forceAssets || Boolean(sourceUpdate) || dirtyAtStart.avatarImages,
       itemImages: forceAssets || dirtyAtStart.itemImages,
       thumbnail: forceAssets || dirtyAtStart.thumbnail || dirtyAtStart.settings,
     };
     characterAutosavePromise = characterAutosavePromise.then(async () => {
       if (!saveCharacterId) return false;
       updateCharacterSaveStatus("保存中…");
+      // 設定・アイテム・画像・サムネイルは、待つ前に同じ時点の物を写し取る
+      // （途中で置き換えなどが起きても、別の時点の物が混ざらないように）。
       const patch = {
         updatedAt: new Date().toISOString(),
         avatarImageSize: { width: CROP.w, height: CROP.h },
@@ -4196,10 +4303,17 @@
       if (savePlan.settings) {
         patch.settingsPayload = buildAllSettingsPayload({ includeItemImages: false, includeBaseline: true });
       }
-      if (savePlan.avatarImages) patch.avatarImageBlobs = await collectAvatarImageBlobsFromRuntime();
       if (savePlan.itemImages) patch.itemImageBlobs = collectItemImageBlobsFromRuntime();
-      if (savePlan.thumbnail) patch.thumbnailDataUrl = await captureCharacterThumbnailDataUrl();
+      const [avatarImageBlobs, thumbnailDataUrl] = await Promise.all([
+        savePlan.avatarImages ? collectAvatarImageBlobsFromRuntime() : null,
+        savePlan.thumbnail ? captureCharacterThumbnailDataUrl() : null,
+      ]);
+      if (savePlan.avatarImages) patch.avatarImageBlobs = avatarImageBlobs;
+      if (savePlan.thumbnail) patch.thumbnailDataUrl = thumbnailDataUrl;
+      if (sourceUpdate) patch.source = sourceUpdate.source;
       await patchCharacterProfile(saveCharacterId, patch);
+      characterSaveFailureMessage = "";
+      if (sourceUpdate && pendingCharacterSourceUpdate === sourceUpdate) pendingCharacterSourceUpdate = null;
       if (activeCharacterId === saveCharacterId) {
         for (const key of Object.keys(savePlan)) {
           if (savePlan[key] && characterDirtyRevision[key] === revisionAtStart[key]) {
@@ -4214,9 +4328,10 @@
       return true;
     }).catch(async (error) => {
       console.warn("キャラ自動保存に失敗しました。", error, reason);
+      characterSaveFailureMessage = error instanceof Error && error.message ? error.message : "保存に失敗しました。";
       updateCharacterSaveStatus("保存失敗");
       try {
-        await patchCharacterProfile(saveCharacterId, { lastError: error instanceof Error ? error.message : "保存に失敗しました。" });
+        await patchCharacterProfile(saveCharacterId, { lastError: characterSaveFailureMessage });
       } catch {
         // 保存失敗情報の保存にも失敗した場合はUI表示だけで続行する。
       }
@@ -4225,8 +4340,25 @@
     return characterAutosavePromise;
   }
 
+  // 今のキャラの変更を保存できなかった時の案内。切り替え・複製を止めて、画面の内容を残したことを伝える。
+  function characterSaveFailedMessage(action) {
+    const reason = characterSaveFailureMessage ? `（${characterSaveFailureMessage.replace(/。$/, "")}）` : "";
+    return `今のキャラの変更を保存できなかったため、${action}を中止しました${reason}。画面の内容はそのまま残っています。「画像込み .purupuru 保存」でバックアップするか、不要なキャラを削除して容量を空けてから、もう一度試してください。`;
+  }
+
+  // 切り替え・置き換え・お絵描きの反映の途中は、画面の画像と設定が別のキャラの物で混ざっていることがある。
+  // その間は、書き出し・OBS への反映・別の置き換えを始めない（理由の文を返す。始めてよい時は ""）。
+  function characterRuntimeBusyReason() {
+    if (OBS_MODE) return "";
+    if (!characterLibraryReady && characterLibraryInitPending) return "キャラ管理の準備中です。少し待ってから、もう一度試してください。";
+    if (characterSwitching) return "キャラの切り替え中です。終わってから、もう一度試してください。";
+    if (characterPackageLoadActive) return ".purupuru の読み込み中です。終わってから、もう一度試してください。";
+    if (drawingAvatarFinishing) return "お絵描きキャラの反映中です。終わってから、もう一度試してください。";
+    return "";
+  }
+
   function canSwitchCharacterNow() {
-    if (OBS_MODE || !characterLibraryReady || characterSwitching || itemMutationActive) return false;
+    if (OBS_MODE || !characterLibraryReady || characterSwitching || itemMutationActive || characterPackageLoadActive) return false;
     if (characterDrag || itemDrag || editDrag || eyeSetupDrag || highlightSetupDrag || faceDepthSetupDrag || neckPivotSetupDrag || hairBundleSetupDrag) return false;
     if (interactionModeActive()) return false;
     return true;
@@ -4251,19 +4383,37 @@
     syncAllSettingControls();
   }
 
+  // 切り替え・追加・複製・削除を断った時の案内。断った理由が編集中・設定中でない時は、その理由を伝える。
+  function characterBlockedMessage(defaultMessage) {
+    if (characterPackageLoadActive) return ".purupuru の読み込み中です。終わってから、もう一度試してください。";
+    if (!OBS_MODE && !characterLibraryReady && characterLibraryInitPending) return "キャラ管理の準備中です。少し待ってから、もう一度試してください。";
+    if (characterSwitching) return "キャラの切り替え中です。終わってから、もう一度試してください。";
+    return defaultMessage;
+  }
+
   async function switchCharacterProfile(nextId) {
     if (!nextId || nextId === activeCharacterId) return true;
     if (!canSwitchCharacterNow()) {
-      setEditStatus("編集中・設定中はキャラを切り替えられません。編集を完了または中止してください。");
+      characterSwitchFailureMessage = characterBlockedMessage("編集中・設定中はキャラを切り替えられません。編集を完了または中止してください。");
+      setEditStatus(characterSwitchFailureMessage);
       return false;
     }
+    characterSwitchFailureMessage = "";
     characterSwitching = true;
     updateCharacterSwitcherDisabled(true);
     updateCharacterSaveStatus("切り替え中…");
     const previousId = activeCharacterId;
     let previousRecord = null;
     try {
-      await flushActiveCharacterAutosave({ reason: "switch-before", forceSettings: true, allowDuringSwitch: true });
+      const saved = await flushActiveCharacterAutosave({ reason: "switch-before", forceSettings: true, allowDuringSwitch: true });
+      if (previousId && !saved) {
+        // 保存できないまま切り替えると、画面にしかない変更（調整値・置き換えた画像など）が消える。
+        // 何も変えずに止め、未保存の印も残す（書き出しや保存のやり直しができるように）。
+        characterSwitchFailureMessage = characterSaveFailedMessage("切り替え");
+        updateCharacterSaveStatus("保存失敗");
+        setEditStatus(characterSwitchFailureMessage);
+        return false;
+      }
       previousRecord = previousId ? await getCharacterProfile(previousId) : null;
       const nextRecord = await getCharacterProfile(nextId);
       if (!nextRecord) throw new Error("切り替え先キャラが見つかりません。");
@@ -4290,11 +4440,13 @@
           rememberActiveCharacterId(previousId);
         } catch (rollbackError) {
           console.error("元キャラへの復元にも失敗しました。", rollbackError);
-          setEditStatus("キャラ切り替えに失敗し、元キャラへの復元にも失敗しました。");
+          characterSwitchFailureMessage = "キャラ切り替えに失敗し、元キャラへの復元にも失敗しました。";
+          setEditStatus(characterSwitchFailureMessage);
           return false;
         }
       }
-      setEditStatus(error instanceof Error ? error.message : "キャラ切り替えに失敗しました。");
+      characterSwitchFailureMessage = error instanceof Error ? error.message : "キャラ切り替えに失敗しました。";
+      setEditStatus(characterSwitchFailureMessage);
       updateCharacterSaveStatus("保存失敗");
       return false;
     } finally {
@@ -4307,7 +4459,7 @@
   async function addCharacterProfileFromFile(file) {
     if (!file) return false;
     if (!canSwitchCharacterNow()) {
-      setEditStatus("編集中・設定中はキャラを追加できません。編集を完了または中止してください。");
+      setEditStatus(characterBlockedMessage("編集中・設定中はキャラを追加できません。編集を完了または中止してください。"));
       return false;
     }
     try {
@@ -4315,7 +4467,11 @@
       updateCharacterSaveStatus("保存中…");
       const record = await buildCharacterProfileRecordFromPuruPuruFile(file);
       await putCharacterProfile(record);
-      await switchCharacterProfile(record.id);
+      if (!(await switchCharacterProfile(record.id))) {
+        // 追加はできている。切り替えられなかった理由（今のキャラを保存できない等）を、そのまま伝える。
+        setEditStatus(`${record.name} を追加しましたが、切り替えられませんでした。${characterSwitchFailureMessage}`);
+        return false;
+      }
       setEditStatus(`${record.name} を追加しました。`);
       return true;
     } catch (error) {
@@ -4332,12 +4488,18 @@
   async function duplicateActiveCharacterProfile() {
     if (!activeCharacterId) return false;
     if (!canSwitchCharacterNow()) {
-      setEditStatus("編集中・設定中はキャラを複製できません。編集を完了または中止してください。");
+      setEditStatus(characterBlockedMessage("編集中・設定中はキャラを複製できません。編集を完了または中止してください。"));
       return false;
     }
     try {
       updateCharacterSwitcherDisabled(true);
-      await flushActiveCharacterAutosave({ reason: "duplicate-before", forceSettings: true, forceAssets: true });
+      // 複製は保存済みの記録から作る。保存できなかったのに続けると、画面の変更が入っていない古い記録を複製し、
+      // そのコピーへ切り替えて画面の変更を失う。
+      if (!(await flushActiveCharacterAutosave({ reason: "duplicate-before", forceSettings: true, forceAssets: true }))) {
+        updateCharacterSaveStatus("保存失敗");
+        setEditStatus(characterSaveFailedMessage("複製"));
+        return false;
+      }
       const current = await getCharacterProfile(activeCharacterId);
       if (!current) throw new Error("複製元キャラが見つかりません。");
       const now = new Date().toISOString();
@@ -4352,7 +4514,10 @@
         lastError: null,
       };
       await putCharacterProfile(copy);
-      await switchCharacterProfile(copy.id);
+      if (!(await switchCharacterProfile(copy.id))) {
+        setEditStatus(`${copy.name} を作成しましたが、切り替えられませんでした。${characterSwitchFailureMessage}`);
+        return false;
+      }
       setEditStatus(`${copy.name} を作成しました。`);
       return true;
     } catch (error) {
@@ -4370,7 +4535,7 @@
     const targetId = String(id || "");
     if (!targetId || !characterLibraryReady) return false;
     if (!canSwitchCharacterNow()) {
-      setEditStatus("編集中・設定中はキャラを削除できません。編集を完了または中止してください。");
+      setEditStatus(characterBlockedMessage("編集中・設定中はキャラを削除できません。編集を完了または中止してください。"));
       return false;
     }
 
@@ -4403,6 +4568,7 @@
         clearTimeout(characterAutosaveTimer);
         await characterAutosavePromise.catch(() => false);
         characterDirty = { settings: false, avatarImages: false, itemImages: false, thumbnail: false };
+        if (pendingCharacterSourceUpdate?.characterId === targetId) pendingCharacterSourceUpdate = null;
         fallbackRecord = fallbackProfile ? await getCharacterProfile(fallbackProfile.id) : null;
         if (!fallbackRecord) throw new Error("削除後に切り替えるキャラが見つかりません。");
       } else {
@@ -5315,7 +5481,7 @@
   async function openDrawingAvatarPanelForActiveCharacterEdit() {
     if (OBS_MODE || !activeCharacterId) return false;
     if (!canSwitchCharacterNow()) {
-      setEditStatus("編集中・設定中はお絵描きキャラを書き直せません。編集を完了または中止してください。");
+      setEditStatus(characterBlockedMessage("編集中・設定中はお絵描きキャラを書き直せません。編集を完了または中止してください。"));
       return false;
     }
     if (drawingAvatarSession && drawingAvatarSession.targetCharacterId !== activeCharacterId) {
@@ -5328,7 +5494,9 @@
     try {
       updateCharacterSwitcherDisabled(true);
       const record = await getCharacterProfile(activeCharacterId);
-      if (!record || record.source?.kind !== DRAWN_AVATAR_SOURCE_KIND) {
+      // 画面の種別も見る。.purupuru で置き換えた直後は、保存が終わるまで記録の由来が古いままのことがある
+      // （古い下絵を開くと、反映した時に置き換えた画像を上書きしてしまう）。
+      if (!record || record.source?.kind !== DRAWN_AVATAR_SOURCE_KIND || activeCharacterSourceKind !== DRAWN_AVATAR_SOURCE_KIND) {
         setEditStatus("現在のキャラはお絵描きキャラではないため、書き直しできません。");
         return false;
       }
@@ -6350,7 +6518,9 @@
     }
     const current = await getCharacterProfile(targetId);
     if (!current) throw new Error("更新するお絵描きキャラが見つかりません。");
-    if (current.source?.kind !== DRAWN_AVATAR_SOURCE_KIND) {
+    // 画面の種別も見る。書き直しを開いた後に .purupuru で置き換えた時は、保存が終わるまで記録の由来が古いままのことがあり、
+    // そのまま反映すると、置き換えた画像を古い下絵で上書きしてしまう。
+    if (current.source?.kind !== DRAWN_AVATAR_SOURCE_KIND || activeCharacterSourceKind !== DRAWN_AVATAR_SOURCE_KIND) {
       throw new Error("このキャラはお絵描きキャラではないため、書き直し更新できません。");
     }
     const size = validateAvatarImageSetDimensions(loadedImages);
@@ -6422,13 +6592,20 @@
         const record = await buildDrawnAvatarCharacterProfileRecord({ loadedImages, itemLayerDrafts, drawingDraft });
         await putCharacterProfile(record);
         const switched = await switchCharacterProfile(record.id);
-        if (!switched) throw new Error("お絵描きキャラへの切り替えに失敗しました。キャラ一覧から手動で切り替えてください。");
+        if (!switched) {
+          // キャラはもう追加してある。もう一度押した時に同じ絵のキャラをもう 1 つ作らないよう、
+          // 追加したキャラの書き直しに切り替える（次は、そのキャラへ切り替えてから反映する）。
+          session.mode = "edit";
+          session.targetCharacterId = record.id;
+          session.startWizardAfterFinish = true;
+          throw new Error(`お絵描きキャラは追加しましたが、切り替えられませんでした。${characterSwitchFailureMessage} もう一度「反映してキャラを更新」を押すと、追加したキャラへ切り替えて反映します。`);
+        }
       }
       drawingAvatarSession = null;
       drawingAvatarStroke = null;
       if (ui.drawingAvatarPanel) ui.drawingAvatarPanel.hidden = true;
       restoreDrawingAvatarFocus();
-      if (session.mode === "edit") {
+      if (session.mode === "edit" && !session.startWizardAfterFinish) {
         setEditStatus("お絵描きキャラを書き直して反映しました。必要ならキャラメニューからもう一度書き直せます。");
       } else {
         // 完成後はそのまま既存の新キャラ作成ウィザードへ進み、顔中心・目・口・髪束を合わせてもらう。
@@ -6762,6 +6939,10 @@
       characterLibraryReady = false;
       showCharacterLibraryUnavailableMessage(error);
       return false;
+    } finally {
+      // 準備が終わるまでの置き換え・書き出しは断っている（保存済みのキャラを当て直すと消えるため）。
+      // 準備に失敗した時（IndexedDB が使えない等）は、キャラ管理なしで置き換え・書き出しができるようにする。
+      characterLibraryInitPending = false;
     }
   }
 
@@ -6952,15 +7133,20 @@
 
   async function buildObsSnapshotPayload() {
     if (!imagesReady) throw new Error("キャラ素材の読み込みが完了していません。");
+    // 画像の組と設定は、待つ前に同じ時点の物を写し取る（途中で切り替え・置き換えが起きても混ざらないように）。
+    // 寸法もここで確かめる。OBS 側（applyObsSnapshot）は、寸法の揃わない組を読み込めない。
+    const avatarImageSet = snapshotAvatarImageSet();
+    const settings = buildAllSettingsPayload({ includeItemImages: true });
+    const createdAt = new Date().toISOString();
     const avatarImages = {};
-    for (const key of Object.keys(AVATAR_PACKAGE_ASSETS)) {
-      avatarImages[key] = await imageToPngDataUrl(images[key]);
+    for (const [key, image] of Object.entries(avatarImageSet)) {
+      avatarImages[key] = await imageToPngDataUrl(image);
     }
     return {
       type: "purupuru-obs-snapshot",
       version: 1,
-      createdAt: new Date().toISOString(),
-      settings: buildAllSettingsPayload({ includeItemImages: true }),
+      createdAt,
+      settings,
       avatarImages,
     };
   }
@@ -6988,6 +7174,12 @@
 
   async function pushObsSnapshot() {
     const now = performance.now();
+    const busyReason = characterRuntimeBusyReason();
+    if (busyReason) {
+      setObsStatus(busyReason);
+      setEditStatus(busyReason);
+      return false;
+    }
     if (obsSnapshotPostPending) {
       setObsStatus("OBS反映中です。完了してから再実行してください。");
       return false;
@@ -12837,12 +13029,10 @@
       return true;
     }
 
-    function detectLoop() {
-      if (!st.running) {
-        st.raf = null;
-        return;
-      }
-      st.raf = requestAnimationFrame(detectLoop);
+    // 1 回分の検出。表示中は detectLoop（rAF）から呼ぶ。非表示の間は rAF が止まるため、
+    // hidden input pump が detectOnce として呼ぶ（間隔の上限は、どちらから呼んでも同じ）。
+    function detectStep() {
+      if (!st.running) return;
       if (!st.ready || !st.landmarker || !st.video) return;
       if (st.video.readyState < 2 || st.video.videoWidth === 0) return;
       const now = performance.now();
@@ -12897,6 +13087,15 @@
       st.yaw = lerp(st.yaw, targetYaw, follow);
       st.pitch = lerp(st.pitch, targetPitch, follow);
       onPose({ yaw: st.yaw, pitch: st.pitch });
+    }
+
+    function detectLoop() {
+      if (!st.running) {
+        st.raf = null;
+        return;
+      }
+      st.raf = requestAnimationFrame(detectLoop);
+      detectStep();
     }
 
     async function start() {
@@ -12969,6 +13168,7 @@
       start,
       stop,
       requestCalibration,
+      detectOnce: detectStep,
       isRunning: () => st.running,
     };
   }
@@ -13184,6 +13384,133 @@
     requestMainAnimationFrame();
   }
 
+  // 1 フレーム分の入力（向きの目標・追従・声）を進めて、OBS 連携が ON なら送る。描画はしない。
+  // 表示中は tick から、非表示の間は（rAF が止まるため）hidden input pump から呼ぶ。
+  function advanceInputFrame(timestamp, delta) {
+    animationSeconds += delta;
+
+    if (OBS_MODE) {
+      applyObsExternalTarget(timestamp);
+    } else {
+      updateIdleMotionTarget(timestamp);
+    }
+    if (state.editMode) {
+      setEditPreviewFromKey();
+    } else {
+      const follow60 = clamp(state.followSpeed / 100, 0.02, 0.5);
+      const follow = frameIndependentLerpFactor(follow60, delta);
+      state.angleX += (state.targetX - state.angleX) * follow;
+      state.angleY += (state.targetY - state.angleY) * follow;
+    }
+    maybeTriggerPoseSettleBlink(timestamp, delta);
+    updateVoice(timestamp, delta);
+    publishObsInput(timestamp);
+  }
+
+  // 通常画面が非表示（別のタブ・最小化・Windows では他のウィンドウに完全に覆われた時も）になると、
+  // ブラウザは rAF を止め、ページのタイマーも 1 秒に 1 回ほどに間引く。そのままだと OBS へ入力が届かず、
+  // OBS 側は約 1.2 秒で待機の動きに戻り、口パクも止まる。非表示の間だけ、Worker のタイマー
+  // （ページのタイマーのようには間引かれない）を合図に、入力だけを進めて送り続ける。
+  // 送信の上限（プリセットの sendFps。30fps なら 33.3ms ごと）を下回らないよう、その半分ほどの間隔で回す
+  // （送る間隔は publishObsInput が上限に合わせて間引く。描画はしないので軽い）。
+  const HIDDEN_INPUT_PUMP_INTERVAL_MS = 16;
+  const HIDDEN_INPUT_PUMP_MAX_DELTA_SECONDS = 0.25;
+  const HIDDEN_INPUT_PUMP_WORKER_SOURCE =
+    "let timerId = null;\n" +
+    "self.onmessage = (event) => {\n" +
+    "  if (timerId !== null) clearInterval(timerId);\n" +
+    "  timerId = null;\n" +
+    "  const interval = Number(event.data && event.data.interval) || 0;\n" +
+    "  if (interval > 0) timerId = setInterval(() => self.postMessage(0), interval);\n" +
+    "};\n";
+  let hiddenInputPump = null;
+  let hiddenInputPumpLastTimestamp = 0;
+
+  function hiddenInputPumpShouldRun() {
+    return !OBS_MODE && obsPublishEnabled && document.visibilityState === "hidden";
+  }
+
+  function createHiddenInputPumpTimer(onTick) {
+    try {
+      if (typeof Worker !== "function" || typeof Blob !== "function" || !URL?.createObjectURL) throw new Error("Worker を使えません。");
+      const url = URL.createObjectURL(new Blob([HIDDEN_INPUT_PUMP_WORKER_SOURCE], { type: "text/javascript" }));
+      let worker = null;
+      try {
+        worker = new Worker(url);
+      } finally {
+        // Worker は作った時点でスクリプトを読み込み始めるため、URL はすぐに解放してよい。
+        URL.revokeObjectURL(url);
+      }
+      worker.onmessage = onTick;
+      worker.onerror = (event) => {
+        // Worker が動かなかった時（CSP など）は、間引かれるがページのタイマーで続ける。
+        event?.preventDefault?.();
+        console.warn("非表示の間の入力の送信に Worker を使えなかったため、ページのタイマーで続けます。");
+        if (hiddenInputPump?.worker === worker) {
+          worker.terminate();
+          hiddenInputPump = { worker: null, intervalId: setInterval(onTick, HIDDEN_INPUT_PUMP_INTERVAL_MS) };
+        }
+      };
+      worker.postMessage({ interval: HIDDEN_INPUT_PUMP_INTERVAL_MS });
+      return { worker, intervalId: null };
+    } catch (error) {
+      console.warn("非表示の間の入力の送信に Worker を使えなかったため、ページのタイマーで続けます。", error);
+      return { worker: null, intervalId: setInterval(onTick, HIDDEN_INPUT_PUMP_INTERVAL_MS) };
+    }
+  }
+
+  function startHiddenInputPump() {
+    if (hiddenInputPump) return;
+    hiddenInputPumpLastTimestamp = 0;
+    hiddenInputPump = createHiddenInputPumpTimer(hiddenInputPumpTick);
+  }
+
+  function stopHiddenInputPump() {
+    if (!hiddenInputPump) return;
+    const { worker, intervalId } = hiddenInputPump;
+    hiddenInputPump = null;
+    if (worker) {
+      try {
+        worker.postMessage({ interval: 0 });
+      } catch {
+        // 止まっている Worker への送信の失敗は無視して、そのまま終わらせる。
+      }
+      worker.terminate();
+    }
+    if (intervalId !== null) clearInterval(intervalId);
+  }
+
+  function syncHiddenInputPump() {
+    if (hiddenInputPumpShouldRun()) startHiddenInputPump();
+    else stopHiddenInputPump();
+  }
+
+  function hiddenInputPumpTick() {
+    if (!hiddenInputPumpShouldRun()) {
+      stopHiddenInputPump();
+      return;
+    }
+    const timestamp = performance.now();
+    try {
+      // 設定モードの間は、表示中と同じく送らない（tick も、設定モードの間は入力を進めない）。
+      if (setupModeActive() || state.rangePreviewDirection) {
+        hiddenInputPumpLastTimestamp = timestamp;
+        return;
+      }
+      // 顔の検出も rAF で回っているため、非表示の間は 1 回分ずつここで進める。
+      faceTracker?.detectOnce?.();
+      if (!hiddenInputPumpLastTimestamp) hiddenInputPumpLastTimestamp = timestamp;
+      const delta = Math.max(0, Math.min(HIDDEN_INPUT_PUMP_MAX_DELTA_SECONDS, (timestamp - hiddenInputPumpLastTimestamp) / 1000));
+      hiddenInputPumpLastTimestamp = timestamp;
+      advanceInputFrame(timestamp, delta);
+    } catch (error) {
+      if (timestamp - lastTickErrorLogAt > TICK_ERROR_LOG_INTERVAL_MS) {
+        lastTickErrorLogAt = timestamp;
+        console.error("[hidden input pump] error:", error);
+      }
+    }
+  }
+
   let lastTickErrorLogAt = 0;
   const TICK_ERROR_LOG_INTERVAL_MS = 2000;
   function tick(timestamp) {
@@ -13236,24 +13563,7 @@
         return;
       }
 
-      animationSeconds += delta;
-
-      if (OBS_MODE) {
-        applyObsExternalTarget(timestamp);
-      } else {
-        updateIdleMotionTarget(timestamp);
-      }
-      if (state.editMode) {
-        setEditPreviewFromKey();
-      } else {
-        const follow60 = clamp(state.followSpeed / 100, 0.02, 0.5);
-        const follow = frameIndependentLerpFactor(follow60, delta);
-        state.angleX += (state.targetX - state.angleX) * follow;
-        state.angleY += (state.targetY - state.angleY) * follow;
-      }
-      maybeTriggerPoseSettleBlink(timestamp, delta);
-      updateVoice(timestamp, delta);
-      publishObsInput(timestamp);
+      advanceInputFrame(timestamp, delta);
       advanceBlinkEvent(timestamp);
       updateHairPhysics(delta);
       updateItemDepthMotion(delta);
@@ -13661,10 +13971,13 @@
     } else {
       pauseMainAnimationLoop();
     }
+    // 非表示の間は、OBS 連携が ON なら入力だけを送り続ける（表示に戻ったら tick に戻す）。
+    syncHiddenInputPump();
   }
 
   function shutdownResources() {
     pauseMainAnimationLoop();
+    stopHiddenInputPump();
     closeObsEventSource();
     clearTimeout(blinkTimer);
     audioEngine.close().catch(() => {});
@@ -13684,6 +13997,7 @@
 
   function restoreResourcesAfterPageShow(event) {
     resumeMainAnimationLoop();
+    syncHiddenInputPump();
     if (event.persisted) {
       resetMeshRendererAfterAvatarImageChange();
     }
@@ -13734,7 +14048,7 @@
     ui.characterSwitcherButton?.addEventListener("click", () => toggleCharacterSwitcherMenu());
     ui.addCharacterButton?.addEventListener("click", () => {
       if (!canSwitchCharacterNow()) {
-        setEditStatus("編集中・設定中はキャラを追加できません。編集を完了または中止してください。");
+        setEditStatus(characterBlockedMessage("編集中・設定中はキャラを追加できません。編集を完了または中止してください。"));
         return;
       }
       if (ui.addCharacterFileInput) {
@@ -14282,6 +14596,11 @@
     ui.obsPublishButton?.addEventListener("click", () => setObsPublishEnabled(!obsPublishEnabled));
     ui.savePuruPuruButton?.addEventListener("click", () => savePuruPuruPackage());
     ui.loadPuruPuruButton?.addEventListener("click", () => {
+      const busyReason = characterRuntimeBusyReason();
+      if (busyReason) {
+        setEditStatus(busyReason);
+        return;
+      }
       if (characterLibraryReady && activeCharacterId && !window.confirm("選択した .purupuru で現在のキャラを置き換えます。よろしいですか？")) {
         return;
       }
@@ -14538,6 +14857,8 @@
     })
     .catch((error) => {
       resolveObsSnapshotLoadsReady?.();
+      // 素材を読めなかった時は、キャラ管理の準備もしない。.purupuru での置き換え（復旧の手段）を断らないようにする。
+      characterLibraryInitPending = false;
       loadError = error instanceof Error ? error.message : String(error);
       setStatus("error");
       console.error("loadAssets failed", error);

@@ -9,7 +9,8 @@ const standaloneSource = readFileSync(
   "utf8"
 );
 
-function findBlockEnd(text, openIndex) {
+// openIndex の括弧に対応する閉じ括弧を探す（文字列・コメントの中は飛ばす）。
+function findBlockEnd(text, openIndex, openChar = "{", closeChar = "}") {
   let depth = 0;
   let quote = null;
   let escaped = false;
@@ -51,8 +52,8 @@ function findBlockEnd(text, openIndex) {
       quote = char;
       continue;
     }
-    if (char === "{") depth += 1;
-    if (char === "}") {
+    if (char === openChar) depth += 1;
+    if (char === closeChar) {
       depth -= 1;
       if (depth === 0) return index;
     }
@@ -118,7 +119,11 @@ function findStatementEnd(text, startIndex) {
 function extractFunction(signature, text = source) {
   const start = text.indexOf(signature);
   if (start < 0) throw new Error(`Missing function: ${signature}`);
-  const open = text.indexOf("{", start);
+  // 引数の分割代入（({ reason = "" } = {})）の { を本体と取り違えないよう、引数の ) の後から本体を探す。
+  const paramsOpen = text.indexOf("(", start);
+  const firstBrace = text.indexOf("{", start);
+  const bodySearchFrom = paramsOpen >= 0 && paramsOpen < firstBrace ? findBlockEnd(text, paramsOpen, "(", ")") : start;
+  const open = text.indexOf("{", bodySearchFrom);
   const end = findBlockEnd(text, open);
   return text.slice(start, end + 1);
 }
@@ -463,20 +468,29 @@ let deletedAutoSourceKinds = new Set();
 let profilesById = new Map();
 let characterProfilesCache = [];
 let activeCharacterId = null;
+// 画面の種別（applyCharacterProfileRecord が記録の由来から設定する）。
+let activeCharacterSourceKind = "";
+let characterSwitchFailureMessage = "";
 let liveSettingsOwner = null;
 let events = [];
 let builtSeedOptions = [];
 let switchShouldFail = false;
 let nextSeedId = 0;
+let newDrawnRecord = null;
+let wizardStarted = 0;
 
 function resetCharacters(records, activeId) {
   profilesById = new Map(records.map((record) => [record.id, copyRecord(record)]));
   characterProfilesCache = records.map((record) => ({ id: record.id, name: record.name }));
   activeCharacterId = activeId;
+  activeCharacterSourceKind = records.find((record) => record.id === activeId)?.source?.kind || "";
+  characterSwitchFailureMessage = "";
   liveSettingsOwner = activeId;
   events = [];
   builtSeedOptions = [];
   switchShouldFail = false;
+  newDrawnRecord = null;
+  wizardStarted = 0;
 }
 
 function autoCharacterSourceWasDeleted(kind) { return deletedAutoSourceKinds.has(kind); }
@@ -495,13 +509,20 @@ async function putCharacterProfile(record) { events.push("put:" + record.id); pr
 // 画面の状態（今のキャラの設定）を、liveSettingsOwner で表す。
 async function switchCharacterProfile(nextId) {
   events.push("switch:" + nextId);
-  if (switchShouldFail || !profilesById.has(nextId)) return false;
+  if (switchShouldFail || !profilesById.has(nextId)) {
+    characterSwitchFailureMessage = "今のキャラの変更を保存できなかったため、切り替えを中止しました。";
+    return false;
+  }
   events.push("flush:" + activeCharacterId);
   activeCharacterId = nextId;
+  activeCharacterSourceKind = profilesById.get(nextId).source?.kind || "";
   liveSettingsOwner = nextId;
   return true;
 }
-async function applyCharacterProfileRecord(record) { liveSettingsOwner = record.id; }
+async function applyCharacterProfileRecord(record) {
+  liveSettingsOwner = record.id;
+  activeCharacterSourceKind = record.source?.kind || "";
+}
 function buildDrawnAvatarSettingsPayloadForUpdate() { return { from: liveSettingsOwner }; }
 function validateAvatarImageSetDimensions() { return { w: 1024, h: 1536 }; }
 function collectItemImageBlobsFromSettingsPayload() { return {}; }
@@ -525,10 +546,13 @@ function setDrawingAvatarStatus(text) { drawingAvatarStatus = text; }
 async function buildDrawnAvatarImages() { return {}; }
 async function buildDrawnAvatarItemLayerDrafts() { return []; }
 async function serializeDrawingAvatarSession() { return { layers: "drawn" }; }
-async function buildDrawnAvatarCharacterProfileRecord() { throw new Error("新規作成の経路は使わない"); }
+async function buildDrawnAvatarCharacterProfileRecord() {
+  if (!newDrawnRecord) throw new Error("新規作成の経路は使わない");
+  return copyRecord(newDrawnRecord);
+}
 function restoreDrawingAvatarFocus() {}
 function setEditStatus() {}
-function startCharacterWizard() {}
+function startCharacterWizard() { wizardStarted += 1; }
 
 const drawnA = { id: "A", name: "お絵描きA", source: { kind: DRAWN_AVATAR_SOURCE_KIND }, settingsPayload: { from: "A" } };
 const otherB = { id: "B", name: "キャラB", source: { kind: "purupuru" }, settingsPayload: { from: "B" } };
@@ -599,6 +623,42 @@ await expectReject(
 );
 assert.deepEqual(events, []);
 assert.deepEqual(profilesById.get("A"), drawnA);
+
+// 書き直しの相手を .purupuru で置き換えた直後（保存が終わる前で、記録の由来はまだお絵描き）は、
+// 古い下絵で上書きしない（画面の種別はもう「読み込んだキャラ」）。
+resetCharacters([drawnA, otherB], "A");
+activeCharacterSourceKind = "purupuru";
+drawingAvatarSession = { mode: "edit", targetCharacterId: "A" };
+assert.equal(await finishDrawingAvatarCreation(), false);
+assert.deepEqual(events, []);
+assert.deepEqual(profilesById.get("A"), drawnA);
+assert.match(drawingAvatarStatus, /お絵描きキャラではない/);
+
+// 新しく作ったキャラへ切り替えられなかった時は、キャラは 1 つだけ追加し、もう一度押すとそのキャラへ切り替えて反映する
+// （同じ絵のキャラを 2 つ作らない）。反映の後は、新しく作った時と同じく設定の案内を始める。
+resetCharacters([otherB], "B");
+newDrawnRecord = { id: "N", name: "お絵描きN", source: { kind: DRAWN_AVATAR_SOURCE_KIND }, settingsPayload: { from: "N" } };
+switchShouldFail = true;
+const createSession = { mode: "create", targetCharacterId: null };
+drawingAvatarSession = createSession;
+assert.equal(await finishDrawingAvatarCreation(), false);
+assert.deepEqual(events, ["put:N", "switch:N"]);
+assert.equal(profilesById.size, 2);
+assert.equal(drawingAvatarSession, createSession);
+assert.equal(createSession.mode, "edit");
+assert.equal(createSession.targetCharacterId, "N");
+assert.match(drawingAvatarStatus, /追加しましたが、切り替えられませんでした/);
+assert.match(drawingAvatarStatus, /保存できなかった/);
+assert.equal(wizardStarted, 0);
+switchShouldFail = false;
+newDrawnRecord = { id: "N2", name: "作り直してはいけない", source: { kind: DRAWN_AVATAR_SOURCE_KIND } };
+events = [];
+assert.equal(await finishDrawingAvatarCreation(), true);
+assert.deepEqual(events, ["switch:N", "flush:B", "put:N"]);
+assert.equal(profilesById.size, 2, "2 回目に押してもキャラを増やさない");
+assert.equal(activeCharacterId, "N");
+assert.equal(drawingAvatarSession, null);
+assert.equal(wizardStarted, 1);
 })();
 
 async function expectReject(fn, pattern) {
@@ -839,3 +899,596 @@ ${extractFunction("async function loadObsSnapshotIfAvailable(")}
 `;
 
 await vm.runInNewContext(obsQueueProgram, { assert, setTimeout, console: { warn() {} } });
+
+
+// キャラの保存・置き換え・書き出し: 保存できない時に切り替えない・読み込みの間は相手を変えない・
+// 待つ前に同じ時点の物を写し取る。app.js の本物の関数を使い、IndexedDB と画面の処理だけを小さな物で代用する。
+const characterLibraryDefinitions = [
+  extractConst("AVATAR_PACKAGE_ASSETS"),
+  extractConst("PURUPURU_PACKAGE_VERSION"),
+  extractConst("MAX_PURUPURU_PACKAGE_SIZE"),
+  extractConst("DEMO_AVATAR02_SOURCE_KIND"),
+  extractConst("DEMO_AVATAR03_SOURCE_KIND"),
+  extractFunction("function characterSaveFailedMessage("),
+  extractFunction("function characterRuntimeBusyReason("),
+  extractFunction("function canSwitchCharacterNow("),
+  extractFunction("function characterBlockedMessage("),
+  extractFunction("function markActiveCharacterDirty("),
+  extractFunction("function scheduleActiveCharacterAutosave("),
+  extractFunction("function activeCharacterHasPendingSave("),
+  extractFunction("async function flushActiveCharacterAutosave("),
+  extractFunction("async function switchCharacterProfile("),
+  extractFunction("async function addCharacterProfileFromFile("),
+  extractFunction("async function duplicateActiveCharacterProfile("),
+  extractFunction("function characterSourceForReplacedPackage("),
+  extractFunction("async function loadPuruPuruPackageFromFile("),
+  extractFunction("function snapshotAvatarImageSet("),
+  extractFunction("async function collectAvatarImageBlobsFromRuntime("),
+  extractFunction("async function buildPuruPuruPackagePayload("),
+  extractFunction("async function savePuruPuruPackage("),
+  extractFunction("async function buildObsSnapshotPayload("),
+  extractFunction("async function pushObsSnapshot("),
+].join("\n\n");
+
+const characterLibraryProgram = `
+${characterLibraryDefinitions}
+
+function copyRecord(record) { return JSON.parse(JSON.stringify(record)); }
+function deferred() {
+  let resolve = null;
+  const promise = new Promise((done) => { resolve = done; });
+  return { promise, resolve };
+}
+
+// 自動保存のタイマーは勝手には動かさない。かけた物を覚えておき、検査の中で fireAutosaveTimer() で動かす。
+let pendingTimers = new Map();
+let nextTimerId = 1;
+function setTimeout(callback) {
+  const id = nextTimerId++;
+  pendingTimers.set(id, callback);
+  return id;
+}
+function clearTimeout(id) { pendingTimers.delete(id); }
+// 自動保存のタイマーがかかっていれば動かし、動かしたかを返す（保存は characterAutosavePromise で待つ）。
+function fireAutosaveTimer() {
+  const callback = pendingTimers.get(characterAutosaveTimer);
+  if (!callback) return false;
+  pendingTimers.delete(characterAutosaveTimer);
+  callback();
+  return true;
+}
+
+const OBS_MODE = false;
+const CROP = { w: 4, h: 6 };
+let characterLibraryReady = true;
+let characterLibraryInitPending = false;
+let characterSwitching = false;
+let characterPackageLoadActive = false;
+let drawingAvatarFinishing = false;
+let itemMutationActive = false;
+let characterDrag = null, itemDrag = null, editDrag = null, eyeSetupDrag = null, highlightSetupDrag = null;
+let faceDepthSetupDrag = null, neckPivotSetupDrag = null, hairBundleSetupDrag = null;
+function interactionModeActive() { return false; }
+
+let activeCharacterId = null;
+let activeCharacterSourceKind = "";
+let characterDirty = { settings: false, avatarImages: false, itemImages: false, thumbnail: false };
+const characterDirtyRevision = { settings: 0, avatarImages: 0, itemImages: 0, thumbnail: 0 };
+let suspendCharacterDirtyTracking = 0;
+let characterAutosaveTimer = null;
+let characterAutosavePromise = Promise.resolve();
+let characterSaveFailureMessage = "";
+let characterSwitchFailureMessage = "";
+let pendingCharacterSourceUpdate = null;
+let obsSnapshotPostPending = false;
+let lastObsSnapshotPostAt = -1e9;
+let imagesReady = true;
+const performance = { now: () => 1e6 };
+
+// 画面に出ているキャラ（画像・設定・アイテム・ステージ）を、持ち主の名前で表す。
+let images = {};
+let itemLayers = [];
+let liveOwner = null;
+function showOnScreen(owner, { width = CROP.w, height = CROP.h } = {}) {
+  liveOwner = owner;
+  images = {};
+  for (const key of Object.keys(AVATAR_PACKAGE_ASSETS)) images[key] = { owner, width, height };
+  itemLayers = [{ id: 1, name: "item.png", src: "data:item-" + owner }];
+}
+
+let profilesById = new Map();
+let patches = [];
+let saveShouldFail = false;
+let parseGate = null;
+let parsedFiles = [];
+let deletedAutoKinds = [];
+let statusHistory = [];
+let editStatus = "";
+let obsStatus = "";
+let lastZipFiles = null;
+let onFirstEncode = null;
+
+function reset(records, activeId) {
+  profilesById = new Map(records.map((record) => [record.id, copyRecord(record)]));
+  activeCharacterId = activeId;
+  activeCharacterSourceKind = records.find((record) => record.id === activeId)?.source?.kind || "";
+  showOnScreen(activeId);
+  characterDirty = { settings: false, avatarImages: false, itemImages: false, thumbnail: false };
+  for (const key of Object.keys(characterDirtyRevision)) characterDirtyRevision[key] = 0;
+  characterLibraryReady = true;
+  characterLibraryInitPending = false;
+  characterSwitching = false;
+  characterPackageLoadActive = false;
+  drawingAvatarFinishing = false;
+  characterAutosavePromise = Promise.resolve();
+  characterAutosaveTimer = null;
+  pendingTimers = new Map();
+  characterSaveFailureMessage = "";
+  characterSwitchFailureMessage = "";
+  pendingCharacterSourceUpdate = null;
+  patches = [];
+  saveShouldFail = false;
+  parseGate = null;
+  parsedFiles = [];
+  deletedAutoKinds = [];
+  statusHistory = [];
+  editStatus = "";
+  obsStatus = "";
+  lastZipFiles = null;
+  onFirstEncode = null;
+}
+
+async function getCharacterProfile(id) { return profilesById.has(id) ? copyRecord(profilesById.get(id)) : null; }
+async function putCharacterProfile(record) { profilesById.set(record.id, copyRecord(record)); }
+async function patchCharacterProfile(id, patch) {
+  if (saveShouldFail && !("lastError" in patch && Object.keys(patch).length === 1)) throw new Error("ブラウザの保存容量が足りません。");
+  patches.push(copyRecord(patch));
+  profilesById.set(id, { ...profilesById.get(id), ...copyRecord(patch) });
+}
+async function applyCharacterProfileRecord(record) {
+  showOnScreen(record.id);
+  activeCharacterSourceKind = String(record.source?.kind || "");
+  return true;
+}
+function rememberActiveCharacterId() {}
+function updateCharacterSaveStatus(text) { statusHistory.push(text); }
+function updateCharacterSwitcherDisabled() {}
+async function updateCharacterSwitcherUi() {}
+function closeCharacterSwitcherMenu() {}
+function setEditStatus(text) { editStatus = text; }
+function setObsStatus(text) { obsStatus = text; }
+function createCharacterId() { return "copy-1"; }
+async function buildCharacterProfileRecordFromPuruPuruFile(file) {
+  return { id: "added", name: file.name.replace(".purupuru", ""), source: { kind: "purupuru", fileName: file.name } };
+}
+async function parsePuruPuruPackageBlob(file) {
+  parsedFiles.push(file.name);
+  if (parseGate) await parseGate.promise;
+  if (file.broken) throw new Error(".purupuru の形式が正しくありません。");
+  return { owner: file.owner };
+}
+async function applyParsedPuruPuruPackage(parsed) {
+  showOnScreen(parsed.owner);
+  return true;
+}
+function tryRememberAllSettingsPayload() {}
+function rememberDeletedAutoCharacterSourceKind(kind) { if (kind === DEMO_AVATAR02_SOURCE_KIND || kind === DEMO_AVATAR03_SOURCE_KIND) deletedAutoKinds.push(kind); }
+function managedDemoAvatarSourceKindForProfile(record) {
+  const kind = record?.source?.kind;
+  return kind === DEMO_AVATAR02_SOURCE_KIND || kind === DEMO_AVATAR03_SOURCE_KIND ? kind : "";
+}
+
+// 画面から読む物。待つ処理は、呼ばれた時の持ち主を先に読み、待ってから返す（本物と同じ順）。
+function buildAllSettingsPayload() { return { owner: liveOwner }; }
+function collectItemImageBlobsFromRuntime() { return { owner: liveOwner }; }
+async function captureCharacterThumbnailDataUrl() {
+  const owner = liveOwner;
+  await Promise.resolve();
+  return "thumb:" + owner;
+}
+function validateAvatarImageDimensions(image, key, expected) {
+  if (image.width !== expected.w || image.height !== expected.h) {
+    throw new Error(key + " のサイズが他のキャラ素材と一致しません。");
+  }
+  return { w: image.width, h: image.height };
+}
+async function encodeImage(image, prefix) {
+  if (onFirstEncode) {
+    const hook = onFirstEncode;
+    onFirstEncode = null;
+    await Promise.resolve();
+    hook();
+  }
+  await Promise.resolve();
+  return prefix + image.owner;
+}
+function imageToPngBlob(image) { return encodeImage(image, "png:"); }
+function imageToPngU8(image) { return encodeImage(image, "png:"); }
+function imageToPngDataUrl(image) { return encodeImage(image, "data:"); }
+function serializeItemLayer(layer) { return { id: layer.id, name: layer.name }; }
+function safePackagePathName(name) { return name; }
+function dataUrlToU8(value) { return "u8:" + value; }
+function textToU8(text) { return text; }
+function buildStoredZip(files) { lastZipFiles = files; return { length: 1 }; }
+
+const recordA = { id: "A", name: "キャラA", source: { kind: "default" } };
+const recordB = { id: "B", name: "キャラB", source: { kind: "purupuru", fileName: "b.purupuru" } };
+const recordDemo2 = { id: "D2", name: "キャラ2", source: { kind: DEMO_AVATAR02_SOURCE_KIND, assetMap: { base: "assets/demo-avatar02/base.png" } } };
+const recordDrawn = { id: "W", name: "お絵描き", source: { kind: "drawn-avatar", drawingAvatarDraft: { layers: [] } } };
+const replaceFile = { name: "mine.purupuru", owner: "P" };
+
+(async () => {
+// 1-1. 今のキャラを保存できない時は、切り替えない（画面の変更も、未保存の印も残す）。
+reset([recordA, recordB], "A");
+markActiveCharacterDirty("settings", "slider");
+saveShouldFail = true;
+assert.equal(await switchCharacterProfile("B"), false);
+assert.equal(activeCharacterId, "A");
+assert.equal(liveOwner, "A");
+assert.equal(characterDirty.settings, true);
+assert.equal(characterSwitching, false);
+assert.equal(statusHistory.at(-1), "保存失敗");
+assert.match(editStatus, /切り替えを中止しました/);
+assert.match(editStatus, /保存容量が足りません/);
+assert.deepEqual(profilesById.get("B"), recordB);
+// 保存できるようになれば、保存してから切り替える。
+saveShouldFail = false;
+assert.equal(await switchCharacterProfile("B"), true);
+assert.deepEqual(profilesById.get("A").settingsPayload, { owner: "A" });
+assert.equal(activeCharacterId, "B");
+assert.equal(liveOwner, "B");
+
+// 1-2. 複製の前に保存できない時は、古い記録から複製しない。
+reset([recordA, recordB], "A");
+markActiveCharacterDirty("settings", "slider");
+saveShouldFail = true;
+assert.equal(await duplicateActiveCharacterProfile(), false);
+assert.equal(profilesById.size, 2);
+assert.equal(activeCharacterId, "A");
+assert.equal(characterDirty.settings, true);
+assert.match(editStatus, /複製を中止しました/);
+
+// 1-3. 追加したキャラへ切り替えられない時は、「追加しました」だけを出さない。
+reset([recordA, recordB], "A");
+markActiveCharacterDirty("settings", "slider");
+saveShouldFail = true;
+assert.equal(await addCharacterProfileFromFile({ name: "new.purupuru" }), false);
+assert.ok(profilesById.has("added"), "追加はできている");
+assert.equal(activeCharacterId, "A");
+assert.match(editStatus, /追加しましたが、切り替えられませんでした/);
+assert.match(editStatus, /保存できなかった/);
+
+// 1-4. 複製: 保存できれば、保存した記録から作って切り替える。
+reset([recordA, recordB], "A");
+markActiveCharacterDirty("settings", "slider");
+assert.equal(await duplicateActiveCharacterProfile(), true);
+assert.equal(profilesById.get("copy-1").source.kind, "duplicate");
+assert.deepEqual(profilesById.get("copy-1").settingsPayload, { owner: "A" });
+assert.equal(activeCharacterId, "copy-1");
+
+// 2-1. 置き換えた画像と由来を、同じ書き込みで保存する。同梱のキャラ2は、次の起動で足し直さない。
+reset([recordDemo2, recordB], "D2");
+assert.equal(await loadPuruPuruPackageFromFile(replaceFile), true);
+assert.equal(patches.length, 1);
+assert.deepEqual(patches[0].source, { kind: "purupuru", fileName: "mine.purupuru" });
+assert.equal(patches[0].avatarImageBlobs.backHair, "png:P");
+assert.deepEqual(patches[0].settingsPayload, { owner: "P" });
+assert.deepEqual(profilesById.get("D2").source, { kind: "purupuru", fileName: "mine.purupuru" });
+assert.equal(activeCharacterSourceKind, "purupuru");
+assert.deepEqual(deletedAutoKinds, [DEMO_AVATAR02_SOURCE_KIND]);
+assert.equal(pendingCharacterSourceUpdate, null);
+assert.ok(Object.values(characterDirty).every((value) => !value));
+assert.equal(characterPackageLoadActive, false);
+
+// 2-2. 保存に失敗しても由来は残り、次の保存で画像と一緒に書く。保存が済むまで、由来の古い記録はそのまま。
+reset([recordDrawn, recordB], "W");
+saveShouldFail = true;
+assert.equal(await loadPuruPuruPackageFromFile(replaceFile), true);
+assert.equal(profilesById.get("W").source.kind, "drawn-avatar");
+assert.equal(activeCharacterSourceKind, "purupuru");
+assert.equal(pendingCharacterSourceUpdate.characterId, "W");
+assert.equal(statusHistory.at(-1), "保存失敗");
+saveShouldFail = false;
+assert.equal(await flushActiveCharacterAutosave({ reason: "retry" }), true);
+assert.deepEqual(patches.at(-1).source, { kind: "purupuru", fileName: "mine.purupuru" });
+assert.equal(patches.at(-1).avatarImageBlobs.frontHair, "png:P");
+assert.equal(pendingCharacterSourceUpdate, null);
+
+// 3-1. 読み込みの間は、切り替え・複製をしない。置き換える相手は、読み込みを始めた時のキャラのまま。
+reset([recordA, recordB], "A");
+parseGate = deferred();
+const loading = loadPuruPuruPackageFromFile(replaceFile);
+assert.equal(characterPackageLoadActive, true);
+assert.equal(await switchCharacterProfile("B"), false);
+assert.match(editStatus, /読み込み中/);
+assert.equal(await duplicateActiveCharacterProfile(), false);
+assert.equal(await flushActiveCharacterAutosave({ reason: "timer" }), false, "読み込みの途中の状態は保存しない");
+assert.equal(await savePuruPuruPackage(), false);
+assert.match(editStatus, /読み込み中/);
+parseGate.resolve();
+assert.equal(await loading, true);
+assert.equal(activeCharacterId, "A");
+assert.equal(profilesById.get("A").avatarImageBlobs.backHair, "png:P");
+assert.deepEqual(profilesById.get("B"), recordB);
+assert.equal(characterPackageLoadActive, false);
+
+// 3-2. 読み込みの間に今のキャラが変わっていたら、置き換えない。
+reset([recordA, recordB], "A");
+parseGate = deferred();
+const changedLoading = loadPuruPuruPackageFromFile(replaceFile);
+activeCharacterId = "B";
+parseGate.resolve();
+assert.equal(await changedLoading, false);
+assert.match(editStatus, /キャラが変わったため/);
+assert.equal(liveOwner, "A");
+assert.equal(patches.length, 0);
+
+// 3-2b. 読み込みの間に来た自動保存は、保存せずに戻る。読み込みに失敗した時（画面は元のまま）は、
+// 自動保存をかけ直して、読み込みの前の変更を保存する（かけ直さないと、次の操作まで保存されない）。
+reset([recordA, recordB], "A");
+markActiveCharacterDirty("settings", "slider");
+parseGate = deferred();
+const brokenLoading = loadPuruPuruPackageFromFile({ name: "broken.purupuru", owner: "X", broken: true });
+assert.equal(fireAutosaveTimer(), true, "読み込みの前の変更で、自動保存がかかっている");
+await characterAutosavePromise;
+assert.equal(patches.length, 0, "読み込みの途中は保存しない");
+parseGate.resolve();
+assert.equal(await brokenLoading, false);
+assert.match(editStatus, /形式が正しくありません/);
+assert.equal(liveOwner, "A");
+assert.equal(characterDirty.settings, true);
+assert.equal(fireAutosaveTimer(), true, "読み込みが終わったら、自動保存をかけ直す");
+assert.equal(await characterAutosavePromise, true);
+assert.deepEqual(profilesById.get("A").settingsPayload, { owner: "A" });
+assert.equal(characterDirty.settings, false);
+assert.equal(statusHistory.at(-1), "保存済み");
+// 変更が無ければ、かけ直さない。
+reset([recordA], "A");
+assert.equal(await loadPuruPuruPackageFromFile({ name: "broken.purupuru", owner: "X", broken: true }), false);
+assert.equal(fireAutosaveTimer(), false);
+
+// 3-3. キャラ管理の準備中は、置き換え・書き出し・OBS への反映をしない（準備の最後に、保存済みのキャラが当たるため）。
+reset([recordA], "A");
+characterLibraryReady = false;
+characterLibraryInitPending = true;
+assert.equal(await loadPuruPuruPackageFromFile(replaceFile), false);
+assert.match(editStatus, /準備中/);
+assert.deepEqual(parsedFiles, []);
+assert.equal(await savePuruPuruPackage(), false);
+assert.equal(await pushObsSnapshot(), false);
+assert.match(obsStatus, /準備中/);
+assert.equal(await switchCharacterProfile("B"), false);
+assert.match(editStatus, /準備中/);
+// 準備に失敗した時（IndexedDB を使えない等）は、キャラ管理なしで置き換えられる。
+characterLibraryInitPending = false;
+assert.equal(await loadPuruPuruPackageFromFile(replaceFile), true);
+assert.equal(liveOwner, "P");
+assert.equal(patches.length, 0);
+assert.equal(pendingCharacterSourceUpdate, null);
+
+// 3-4. 切り替え・お絵描きの反映の途中も、書き出し・OBS への反映はしない。
+reset([recordA], "A");
+characterSwitching = true;
+assert.equal(await pushObsSnapshot(), false);
+assert.match(obsStatus, /切り替え中/);
+characterSwitching = false;
+drawingAvatarFinishing = true;
+assert.equal(await savePuruPuruPackage(), false);
+assert.match(editStatus, /お絵描きキャラの反映中/);
+
+// 4-1. .purupuru の書き出し: 途中で画面のキャラが変わっても、写し取った時点のキャラだけを書き出す。
+reset([recordA, recordB], "A");
+onFirstEncode = () => showOnScreen("B");
+await buildPuruPuruPackagePayload();
+for (const path of Object.values(AVATAR_PACKAGE_ASSETS)) assert.equal(lastZipFiles[path], "png:A", path);
+assert.equal(JSON.parse(lastZipFiles["settings.json"]).owner, "A");
+assert.equal(lastZipFiles["items/item-1-item.png"], "u8:data:item-A");
+assert.equal(lastZipFiles["thumbnail.png"], "u8:thumb:A");
+assert.equal(liveOwner, "B");
+
+// 4-2. OBS へのスナップショットも同じ。寸法の揃わない組は、送る前に止める。
+reset([recordA, recordB], "A");
+onFirstEncode = () => showOnScreen("B");
+const snapshot = await buildObsSnapshotPayload();
+assert.ok(Object.values(snapshot.avatarImages).every((value) => value === "data:A"), JSON.stringify(snapshot.avatarImages));
+assert.deepEqual(snapshot.settings, { owner: "A" });
+reset([recordA], "A");
+images.eyesOpenMouthOpen = { owner: "A", width: CROP.w + 2, height: CROP.h };
+await assert.rejects(buildObsSnapshotPayload(), /サイズが他のキャラ素材と一致しません/);
+await assert.rejects(buildPuruPuruPackagePayload(), /サイズが他のキャラ素材と一致しません/);
+
+// 4-3. 自動保存も、画像・設定・アイテム・サムネイルを同じ時点で写し取る。
+reset([recordA, recordB], "A");
+markActiveCharacterDirty("avatarImages", "replace");
+onFirstEncode = () => showOnScreen("B");
+assert.equal(await flushActiveCharacterAutosave({ reason: "autosave" }), true);
+const saved = patches.at(-1);
+assert.ok(Object.values(saved.avatarImageBlobs).every((value) => value === "png:A"), JSON.stringify(saved.avatarImageBlobs));
+assert.deepEqual(saved.settingsPayload, { owner: "A" });
+assert.deepEqual(saved.itemImageBlobs, { owner: "A" });
+assert.equal(saved.thumbnailDataUrl, "thumb:A");
+})();
+`;
+
+await vm.runInNewContext(characterLibraryProgram, {
+  assert,
+  console: { warn() {}, error() {}, log() {} },
+});
+
+// 通常画面が非表示の間も、OBS 連携が ON なら入力を送り続ける（rAF が止まるため、Worker のタイマーを合図にする）。
+const hiddenInputDefinitions = [
+  extractConst("HIDDEN_INPUT_PUMP_INTERVAL_MS"),
+  extractConst("HIDDEN_INPUT_PUMP_MAX_DELTA_SECONDS"),
+  extractConst("HIDDEN_INPUT_PUMP_WORKER_SOURCE"),
+  extractFunction("function clamp("),
+  extractFunction("function frameIndependentLerpFactor("),
+  extractFunction("function advanceInputFrame("),
+  extractFunction("function hiddenInputPumpShouldRun("),
+  extractFunction("function createHiddenInputPumpTimer("),
+  extractFunction("function startHiddenInputPump("),
+  extractFunction("function stopHiddenInputPump("),
+  extractFunction("function syncHiddenInputPump("),
+  extractFunction("function hiddenInputPumpTick("),
+  extractFunction("function resetFrameTimingOnResume("),
+].join("\n\n");
+
+const hiddenInputProgram = `
+${hiddenInputDefinitions}
+
+const OBS_MODE = false;
+let obsPublishEnabled = true;
+let hiddenInputPump = null;
+let hiddenInputPumpLastTimestamp = 0;
+let lastTickErrorLogAt = 0;
+const TICK_ERROR_LOG_INTERVAL_MS = 2000;
+let animationSeconds = 0;
+let setupActive = false;
+const state = { editMode: false, followSpeed: 30, targetX: 0.8, targetY: 0, angleX: 0, angleY: 0, rangePreviewDirection: null };
+const document = { visibilityState: "visible" };
+let now = 0;
+const performance = { now: () => now };
+let published = [];
+let voiceUpdates = 0;
+let detectCount = 0;
+let loopEvents = [];
+const faceTracker = { detectOnce() { detectCount += 1; } };
+function setupModeActive() { return setupActive; }
+function applyObsExternalTarget() {}
+function updateIdleMotionTarget() {}
+function setEditPreviewFromKey() {}
+function maybeTriggerPoseSettleBlink() {}
+function updateVoice() { voiceUpdates += 1; }
+function publishObsInput(timestamp) { published.push(timestamp); }
+function pauseMainAnimationLoop() { loopEvents.push("pause"); }
+function resumeMainAnimationLoop() { loopEvents.push("resume"); }
+
+const workers = [];
+let workerShouldThrow = false;
+class Worker {
+  constructor(url) {
+    if (workerShouldThrow) throw new Error("CSP で止められた");
+    this.url = url;
+    this.messages = [];
+    this.terminated = false;
+    this.onmessage = null;
+    this.onerror = null;
+    workers.push(this);
+  }
+  postMessage(message) { this.messages.push(message); }
+  terminate() { this.terminated = true; }
+}
+const URL = { createObjectURL: () => "blob:pump", revokeObjectURL() {} };
+const intervals = new Map();
+let nextIntervalId = 1;
+function setInterval(callback, ms) { const id = nextIntervalId++; intervals.set(id, { callback, ms }); return id; }
+function clearInterval(id) { intervals.delete(id); }
+
+// 表示中は動かさない（描画のループが送る）。
+syncHiddenInputPump();
+assert.equal(workers.length, 0);
+
+// 非表示になったら、描画を止めて、Worker のタイマーで入力を進めて送る。
+document.visibilityState = "hidden";
+resetFrameTimingOnResume();
+assert.deepEqual(loopEvents, ["pause"]);
+assert.equal(workers.length, 1);
+const worker = workers[0];
+assert.deepEqual(worker.messages, [{ interval: HIDDEN_INPUT_PUMP_INTERVAL_MS }]);
+now = 1000;
+worker.onmessage();
+now = 1033;
+worker.onmessage();
+assert.deepEqual(published, [1000, 1033]);
+assert.equal(voiceUpdates, 2);
+assert.equal(detectCount, 2, "顔の検出も 1 回分ずつ進める");
+assert.ok(state.angleX > 0 && state.angleX < 0.8, "向きの追従も進む: " + state.angleX);
+
+// 設定モードの間は、表示中と同じく送らない。
+setupActive = true;
+now = 1066;
+worker.onmessage();
+assert.equal(published.length, 2);
+setupActive = false;
+
+// 1 秒空いても、追従は大きく飛ばさない（1 回で進めるのは 0.25 秒分まで）。
+const before = state.angleX;
+now = 2066;
+worker.onmessage();
+assert.equal(published.length, 3);
+assert.ok(state.angleX - before < 0.8 - before, "0.25 秒分だけ進める");
+
+// 表示に戻ったら、Worker を止めて描画のループに戻す。
+document.visibilityState = "visible";
+resetFrameTimingOnResume();
+assert.deepEqual(loopEvents, ["pause", "resume"]);
+assert.equal(worker.terminated, true);
+assert.equal(hiddenInputPump, null);
+
+// OBS 連携が OFF の時は動かさない。非表示の間に OFF にしたら、次の合図で止まる。
+obsPublishEnabled = false;
+document.visibilityState = "hidden";
+resetFrameTimingOnResume();
+assert.equal(workers.length, 1);
+obsPublishEnabled = true;
+syncHiddenInputPump();
+assert.equal(workers.length, 2);
+obsPublishEnabled = false;
+workers[1].onmessage();
+assert.equal(workers[1].terminated, true);
+assert.equal(hiddenInputPump, null);
+assert.equal(published.length, 3);
+
+// Worker を作れない時・Worker が動かなかった時は、ページのタイマーで続ける。
+obsPublishEnabled = true;
+workerShouldThrow = true;
+syncHiddenInputPump();
+assert.equal(intervals.size, 1);
+const [fallback] = intervals.values();
+assert.equal(fallback.ms, HIDDEN_INPUT_PUMP_INTERVAL_MS);
+now = 3000;
+fallback.callback();
+assert.equal(published.at(-1), 3000);
+stopHiddenInputPump();
+assert.equal(intervals.size, 0);
+workerShouldThrow = false;
+syncHiddenInputPump();
+const failing = workers.at(-1);
+failing.onerror({ preventDefault() {} });
+assert.equal(failing.terminated, true);
+assert.equal(intervals.size, 1);
+assert.equal(hiddenInputPump.worker, null);
+stopHiddenInputPump();
+assert.equal(intervals.size, 0);
+`;
+
+vm.runInNewContext(hiddenInputProgram, { assert, Blob, console: { warn() {}, error() {}, log() {} } });
+
+// Worker の中で動かす小さなスクリプト: 受け取った間隔でタイマーを始め（前のタイマーは止める）、0 で止める。
+{
+  const workerSource = vm.runInNewContext(`${extractConst("HIDDEN_INPUT_PUMP_WORKER_SOURCE")}\nHIDDEN_INPUT_PUMP_WORKER_SOURCE;`);
+  const posted = [];
+  const timers = new Map();
+  let nextTimerId = 1;
+  const workerSelf = { postMessage: (value) => posted.push(value), onmessage: null };
+  vm.runInNewContext(workerSource, {
+    self: workerSelf,
+    setInterval: (callback, ms) => {
+      const id = nextTimerId;
+      nextTimerId += 1;
+      timers.set(id, { callback, ms });
+      return id;
+    },
+    clearInterval: (id) => timers.delete(id),
+  });
+  workerSelf.onmessage({ data: { interval: 33 } });
+  assert.equal(timers.size, 1);
+  const [timer] = timers.values();
+  assert.equal(timer.ms, 33);
+  timer.callback();
+  assert.deepEqual(posted, [0]);
+  workerSelf.onmessage({ data: { interval: 50 } });
+  assert.equal(timers.size, 1, "前のタイマーを止めてから始める");
+  assert.equal([...timers.values()][0].ms, 50);
+  workerSelf.onmessage({ data: { interval: 0 } });
+  assert.equal(timers.size, 0);
+}
