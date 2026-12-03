@@ -2254,6 +2254,9 @@
       return false;
     } finally {
       characterPackageLoadActive = false;
+      // 読み込みの間に来た自動保存は、保存せずに戻っている。読み込みに失敗した時（画面は元のまま）や、
+      // 置き換えの保存に失敗した時も、変更を保存しないまま残さないよう、自動保存をかけ直す。
+      if (activeCharacterHasPendingSave()) scheduleActiveCharacterAutosave("purupuru-load-finished");
       if (targetCharacterId) {
         updateCharacterSwitcherDisabled(false);
         await updateCharacterSwitcherUi();
@@ -4248,6 +4251,13 @@
     characterAutosaveTimer = setTimeout(() => {
       void flushActiveCharacterAutosave({ reason });
     }, 1200);
+  }
+
+  // 今のキャラに、保存を待っている変更があるか（未保存の印、または置き換えの由来の書き込み待ち）。
+  function activeCharacterHasPendingSave() {
+    if (!characterLibraryReady || !activeCharacterId) return false;
+    if (pendingCharacterSourceUpdate?.characterId === activeCharacterId) return true;
+    return Object.values(characterDirty).some(Boolean);
   }
 
   async function flushActiveCharacterAutosave({

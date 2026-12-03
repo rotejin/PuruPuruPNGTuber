@@ -1436,6 +1436,13 @@ class ProjectStaticTests(unittest.TestCase):
             "async function pushObsSnapshot(",
         ]:
             self.assertIn("characterRuntimeBusyReason()", self.js_function_body(app, signature), signature)
+        # 読み込みの間に来た自動保存は保存せずに戻るので、読み込みが終わったら（失敗でも）かけ直す。
+        load_body = self.js_function_body(app, "async function loadPuruPuruPackageFromFile(")
+        load_finally = load_body[load_body.index("} finally {"):]
+        self.assertLess(
+            load_finally.index("characterPackageLoadActive = false;"),
+            load_finally.index('if (activeCharacterHasPendingSave()) scheduleActiveCharacterAutosave("purupuru-load-finished");'),
+        )
         # 切り替えは、今のキャラを保存できた時だけ進める。
         switch_body = self.js_function_body(app, "async function switchCharacterProfile(")
         self.assertIn("if (previousId && !saved) {", switch_body)

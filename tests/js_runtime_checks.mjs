@@ -915,6 +915,7 @@ const characterLibraryDefinitions = [
   extractFunction("function characterBlockedMessage("),
   extractFunction("function markActiveCharacterDirty("),
   extractFunction("function scheduleActiveCharacterAutosave("),
+  extractFunction("function activeCharacterHasPendingSave("),
   extractFunction("async function flushActiveCharacterAutosave("),
   extractFunction("async function switchCharacterProfile("),
   extractFunction("async function addCharacterProfileFromFile("),
@@ -939,9 +940,23 @@ function deferred() {
   return { promise, resolve };
 }
 
-// 自動保存のタイマーは動かさない（保存は、検査の中で直接呼ぶ）。
-function setTimeout() { return 1; }
-function clearTimeout() {}
+// 自動保存のタイマーは勝手には動かさない。かけた物を覚えておき、検査の中で fireAutosaveTimer() で動かす。
+let pendingTimers = new Map();
+let nextTimerId = 1;
+function setTimeout(callback) {
+  const id = nextTimerId++;
+  pendingTimers.set(id, callback);
+  return id;
+}
+function clearTimeout(id) { pendingTimers.delete(id); }
+// 自動保存のタイマーがかかっていれば動かし、動かしたかを返す（保存は characterAutosavePromise で待つ）。
+function fireAutosaveTimer() {
+  const callback = pendingTimers.get(characterAutosaveTimer);
+  if (!callback) return false;
+  pendingTimers.delete(characterAutosaveTimer);
+  callback();
+  return true;
+}
 
 const OBS_MODE = false;
 const CROP = { w: 4, h: 6 };
@@ -1006,6 +1021,8 @@ function reset(records, activeId) {
   characterPackageLoadActive = false;
   drawingAvatarFinishing = false;
   characterAutosavePromise = Promise.resolve();
+  characterAutosaveTimer = null;
+  pendingTimers = new Map();
   characterSaveFailureMessage = "";
   characterSwitchFailureMessage = "";
   pendingCharacterSourceUpdate = null;
@@ -1047,6 +1064,7 @@ async function buildCharacterProfileRecordFromPuruPuruFile(file) {
 async function parsePuruPuruPackageBlob(file) {
   parsedFiles.push(file.name);
   if (parseGate) await parseGate.promise;
+  if (file.broken) throw new Error(".purupuru の形式が正しくありません。");
   return { owner: file.owner };
 }
 async function applyParsedPuruPuruPackage(parsed) {
@@ -1204,6 +1222,30 @@ assert.equal(await changedLoading, false);
 assert.match(editStatus, /キャラが変わったため/);
 assert.equal(liveOwner, "A");
 assert.equal(patches.length, 0);
+
+// 3-2b. 読み込みの間に来た自動保存は、保存せずに戻る。読み込みに失敗した時（画面は元のまま）は、
+// 自動保存をかけ直して、読み込みの前の変更を保存する（かけ直さないと、次の操作まで保存されない）。
+reset([recordA, recordB], "A");
+markActiveCharacterDirty("settings", "slider");
+parseGate = deferred();
+const brokenLoading = loadPuruPuruPackageFromFile({ name: "broken.purupuru", owner: "X", broken: true });
+assert.equal(fireAutosaveTimer(), true, "読み込みの前の変更で、自動保存がかかっている");
+await characterAutosavePromise;
+assert.equal(patches.length, 0, "読み込みの途中は保存しない");
+parseGate.resolve();
+assert.equal(await brokenLoading, false);
+assert.match(editStatus, /形式が正しくありません/);
+assert.equal(liveOwner, "A");
+assert.equal(characterDirty.settings, true);
+assert.equal(fireAutosaveTimer(), true, "読み込みが終わったら、自動保存をかけ直す");
+assert.equal(await characterAutosavePromise, true);
+assert.deepEqual(profilesById.get("A").settingsPayload, { owner: "A" });
+assert.equal(characterDirty.settings, false);
+assert.equal(statusHistory.at(-1), "保存済み");
+// 変更が無ければ、かけ直さない。
+reset([recordA], "A");
+assert.equal(await loadPuruPuruPackageFromFile({ name: "broken.purupuru", owner: "X", broken: true }), false);
+assert.equal(fireAutosaveTimer(), false);
 
 // 3-3. キャラ管理の準備中は、置き換え・書き出し・OBS への反映をしない（準備の最後に、保存済みのキャラが当たるため）。
 reset([recordA], "A");
