@@ -1273,3 +1273,180 @@ await vm.runInNewContext(characterLibraryProgram, {
   console: { warn() {}, error() {}, log() {} },
 });
 
+// 通常画面が非表示の間も、OBS 連携が ON なら入力を送り続ける（rAF が止まるため、Worker のタイマーを合図にする）。
+const hiddenInputDefinitions = [
+  extractConst("HIDDEN_INPUT_PUMP_INTERVAL_MS"),
+  extractConst("HIDDEN_INPUT_PUMP_MAX_DELTA_SECONDS"),
+  extractConst("HIDDEN_INPUT_PUMP_WORKER_SOURCE"),
+  extractFunction("function clamp("),
+  extractFunction("function frameIndependentLerpFactor("),
+  extractFunction("function advanceInputFrame("),
+  extractFunction("function hiddenInputPumpShouldRun("),
+  extractFunction("function createHiddenInputPumpTimer("),
+  extractFunction("function startHiddenInputPump("),
+  extractFunction("function stopHiddenInputPump("),
+  extractFunction("function syncHiddenInputPump("),
+  extractFunction("function hiddenInputPumpTick("),
+  extractFunction("function resetFrameTimingOnResume("),
+].join("\n\n");
+
+const hiddenInputProgram = `
+${hiddenInputDefinitions}
+
+const OBS_MODE = false;
+let obsPublishEnabled = true;
+let hiddenInputPump = null;
+let hiddenInputPumpLastTimestamp = 0;
+let lastTickErrorLogAt = 0;
+const TICK_ERROR_LOG_INTERVAL_MS = 2000;
+let animationSeconds = 0;
+let setupActive = false;
+const state = { editMode: false, followSpeed: 30, targetX: 0.8, targetY: 0, angleX: 0, angleY: 0, rangePreviewDirection: null };
+const document = { visibilityState: "visible" };
+let now = 0;
+const performance = { now: () => now };
+let published = [];
+let voiceUpdates = 0;
+let detectCount = 0;
+let loopEvents = [];
+const faceTracker = { detectOnce() { detectCount += 1; } };
+function setupModeActive() { return setupActive; }
+function applyObsExternalTarget() {}
+function updateIdleMotionTarget() {}
+function setEditPreviewFromKey() {}
+function maybeTriggerPoseSettleBlink() {}
+function updateVoice() { voiceUpdates += 1; }
+function publishObsInput(timestamp) { published.push(timestamp); }
+function pauseMainAnimationLoop() { loopEvents.push("pause"); }
+function resumeMainAnimationLoop() { loopEvents.push("resume"); }
+
+const workers = [];
+let workerShouldThrow = false;
+class Worker {
+  constructor(url) {
+    if (workerShouldThrow) throw new Error("CSP で止められた");
+    this.url = url;
+    this.messages = [];
+    this.terminated = false;
+    this.onmessage = null;
+    this.onerror = null;
+    workers.push(this);
+  }
+  postMessage(message) { this.messages.push(message); }
+  terminate() { this.terminated = true; }
+}
+const URL = { createObjectURL: () => "blob:pump", revokeObjectURL() {} };
+const intervals = new Map();
+let nextIntervalId = 1;
+function setInterval(callback, ms) { const id = nextIntervalId++; intervals.set(id, { callback, ms }); return id; }
+function clearInterval(id) { intervals.delete(id); }
+
+// 表示中は動かさない（描画のループが送る）。
+syncHiddenInputPump();
+assert.equal(workers.length, 0);
+
+// 非表示になったら、描画を止めて、Worker のタイマーで入力を進めて送る。
+document.visibilityState = "hidden";
+resetFrameTimingOnResume();
+assert.deepEqual(loopEvents, ["pause"]);
+assert.equal(workers.length, 1);
+const worker = workers[0];
+assert.deepEqual(worker.messages, [{ interval: HIDDEN_INPUT_PUMP_INTERVAL_MS }]);
+now = 1000;
+worker.onmessage();
+now = 1033;
+worker.onmessage();
+assert.deepEqual(published, [1000, 1033]);
+assert.equal(voiceUpdates, 2);
+assert.equal(detectCount, 2, "顔の検出も 1 回分ずつ進める");
+assert.ok(state.angleX > 0 && state.angleX < 0.8, "向きの追従も進む: " + state.angleX);
+
+// 設定モードの間は、表示中と同じく送らない。
+setupActive = true;
+now = 1066;
+worker.onmessage();
+assert.equal(published.length, 2);
+setupActive = false;
+
+// 1 秒空いても、追従は大きく飛ばさない（1 回で進めるのは 0.25 秒分まで）。
+const before = state.angleX;
+now = 2066;
+worker.onmessage();
+assert.equal(published.length, 3);
+assert.ok(state.angleX - before < 0.8 - before, "0.25 秒分だけ進める");
+
+// 表示に戻ったら、Worker を止めて描画のループに戻す。
+document.visibilityState = "visible";
+resetFrameTimingOnResume();
+assert.deepEqual(loopEvents, ["pause", "resume"]);
+assert.equal(worker.terminated, true);
+assert.equal(hiddenInputPump, null);
+
+// OBS 連携が OFF の時は動かさない。非表示の間に OFF にしたら、次の合図で止まる。
+obsPublishEnabled = false;
+document.visibilityState = "hidden";
+resetFrameTimingOnResume();
+assert.equal(workers.length, 1);
+obsPublishEnabled = true;
+syncHiddenInputPump();
+assert.equal(workers.length, 2);
+obsPublishEnabled = false;
+workers[1].onmessage();
+assert.equal(workers[1].terminated, true);
+assert.equal(hiddenInputPump, null);
+assert.equal(published.length, 3);
+
+// Worker を作れない時・Worker が動かなかった時は、ページのタイマーで続ける。
+obsPublishEnabled = true;
+workerShouldThrow = true;
+syncHiddenInputPump();
+assert.equal(intervals.size, 1);
+const [fallback] = intervals.values();
+assert.equal(fallback.ms, HIDDEN_INPUT_PUMP_INTERVAL_MS);
+now = 3000;
+fallback.callback();
+assert.equal(published.at(-1), 3000);
+stopHiddenInputPump();
+assert.equal(intervals.size, 0);
+workerShouldThrow = false;
+syncHiddenInputPump();
+const failing = workers.at(-1);
+failing.onerror({ preventDefault() {} });
+assert.equal(failing.terminated, true);
+assert.equal(intervals.size, 1);
+assert.equal(hiddenInputPump.worker, null);
+stopHiddenInputPump();
+assert.equal(intervals.size, 0);
+`;
+
+vm.runInNewContext(hiddenInputProgram, { assert, Blob, console: { warn() {}, error() {}, log() {} } });
+
+// Worker の中で動かす小さなスクリプト: 受け取った間隔でタイマーを始め（前のタイマーは止める）、0 で止める。
+{
+  const workerSource = vm.runInNewContext(`${extractConst("HIDDEN_INPUT_PUMP_WORKER_SOURCE")}\nHIDDEN_INPUT_PUMP_WORKER_SOURCE;`);
+  const posted = [];
+  const timers = new Map();
+  let nextTimerId = 1;
+  const workerSelf = { postMessage: (value) => posted.push(value), onmessage: null };
+  vm.runInNewContext(workerSource, {
+    self: workerSelf,
+    setInterval: (callback, ms) => {
+      const id = nextTimerId;
+      nextTimerId += 1;
+      timers.set(id, { callback, ms });
+      return id;
+    },
+    clearInterval: (id) => timers.delete(id),
+  });
+  workerSelf.onmessage({ data: { interval: 33 } });
+  assert.equal(timers.size, 1);
+  const [timer] = timers.values();
+  assert.equal(timer.ms, 33);
+  timer.callback();
+  assert.deepEqual(posted, [0]);
+  workerSelf.onmessage({ data: { interval: 50 } });
+  assert.equal(timers.size, 1, "前のタイマーを止めてから始める");
+  assert.equal([...timers.values()][0].ms, 50);
+  workerSelf.onmessage({ data: { interval: 0 } });
+  assert.equal(timers.size, 0);
+}

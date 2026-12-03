@@ -3190,6 +3190,7 @@
   function setObsPublishEnabled(enabled) {
     obsPublishEnabled = Boolean(enabled);
     syncObsPublishButton();
+    syncHiddenInputPump();
     const preset = currentObsPreset();
     setObsStatus(obsPublishEnabled ? `OBS連携ON: ${preset.label}プリセットで${preset.sendFps}fps上限送信します。` : "OBS連携OFF");
   }
@@ -3446,6 +3447,7 @@
     updateObsUrlPreview();
     obsPublishEnabled = Boolean(runtime.obsPublishEnabled);
     syncObsPublishButton();
+    syncHiddenInputPump();
     if (runtime.section) setSection(runtime.section);
     setDockHidden(Boolean(runtime.dockHidden));
     for (const [key, value] of Object.entries(runtime.stateOverrides || {})) {
@@ -13017,12 +13019,10 @@
       return true;
     }
 
-    function detectLoop() {
-      if (!st.running) {
-        st.raf = null;
-        return;
-      }
-      st.raf = requestAnimationFrame(detectLoop);
+    // 1 回分の検出。表示中は detectLoop（rAF）から呼ぶ。非表示の間は rAF が止まるため、
+    // hidden input pump が detectOnce として呼ぶ（間隔の上限は、どちらから呼んでも同じ）。
+    function detectStep() {
+      if (!st.running) return;
       if (!st.ready || !st.landmarker || !st.video) return;
       if (st.video.readyState < 2 || st.video.videoWidth === 0) return;
       const now = performance.now();
@@ -13077,6 +13077,15 @@
       st.yaw = lerp(st.yaw, targetYaw, follow);
       st.pitch = lerp(st.pitch, targetPitch, follow);
       onPose({ yaw: st.yaw, pitch: st.pitch });
+    }
+
+    function detectLoop() {
+      if (!st.running) {
+        st.raf = null;
+        return;
+      }
+      st.raf = requestAnimationFrame(detectLoop);
+      detectStep();
     }
 
     async function start() {
@@ -13149,6 +13158,7 @@
       start,
       stop,
       requestCalibration,
+      detectOnce: detectStep,
       isRunning: () => st.running,
     };
   }
@@ -13364,6 +13374,133 @@
     requestMainAnimationFrame();
   }
 
+  // 1 フレーム分の入力（向きの目標・追従・声）を進めて、OBS 連携が ON なら送る。描画はしない。
+  // 表示中は tick から、非表示の間は（rAF が止まるため）hidden input pump から呼ぶ。
+  function advanceInputFrame(timestamp, delta) {
+    animationSeconds += delta;
+
+    if (OBS_MODE) {
+      applyObsExternalTarget(timestamp);
+    } else {
+      updateIdleMotionTarget(timestamp);
+    }
+    if (state.editMode) {
+      setEditPreviewFromKey();
+    } else {
+      const follow60 = clamp(state.followSpeed / 100, 0.02, 0.5);
+      const follow = frameIndependentLerpFactor(follow60, delta);
+      state.angleX += (state.targetX - state.angleX) * follow;
+      state.angleY += (state.targetY - state.angleY) * follow;
+    }
+    maybeTriggerPoseSettleBlink(timestamp, delta);
+    updateVoice(timestamp, delta);
+    publishObsInput(timestamp);
+  }
+
+  // 通常画面が非表示（別のタブ・最小化・Windows では他のウィンドウに完全に覆われた時も）になると、
+  // ブラウザは rAF を止め、ページのタイマーも 1 秒に 1 回ほどに間引く。そのままだと OBS へ入力が届かず、
+  // OBS 側は約 1.2 秒で待機の動きに戻り、口パクも止まる。非表示の間だけ、Worker のタイマー
+  // （ページのタイマーのようには間引かれない）を合図に、入力だけを進めて送り続ける。
+  // 送信の上限（プリセットの sendFps。30fps なら 33.3ms ごと）を下回らないよう、その半分ほどの間隔で回す
+  // （送る間隔は publishObsInput が上限に合わせて間引く。描画はしないので軽い）。
+  const HIDDEN_INPUT_PUMP_INTERVAL_MS = 16;
+  const HIDDEN_INPUT_PUMP_MAX_DELTA_SECONDS = 0.25;
+  const HIDDEN_INPUT_PUMP_WORKER_SOURCE =
+    "let timerId = null;\n" +
+    "self.onmessage = (event) => {\n" +
+    "  if (timerId !== null) clearInterval(timerId);\n" +
+    "  timerId = null;\n" +
+    "  const interval = Number(event.data && event.data.interval) || 0;\n" +
+    "  if (interval > 0) timerId = setInterval(() => self.postMessage(0), interval);\n" +
+    "};\n";
+  let hiddenInputPump = null;
+  let hiddenInputPumpLastTimestamp = 0;
+
+  function hiddenInputPumpShouldRun() {
+    return !OBS_MODE && obsPublishEnabled && document.visibilityState === "hidden";
+  }
+
+  function createHiddenInputPumpTimer(onTick) {
+    try {
+      if (typeof Worker !== "function" || typeof Blob !== "function" || !URL?.createObjectURL) throw new Error("Worker を使えません。");
+      const url = URL.createObjectURL(new Blob([HIDDEN_INPUT_PUMP_WORKER_SOURCE], { type: "text/javascript" }));
+      let worker = null;
+      try {
+        worker = new Worker(url);
+      } finally {
+        // Worker は作った時点でスクリプトを読み込み始めるため、URL はすぐに解放してよい。
+        URL.revokeObjectURL(url);
+      }
+      worker.onmessage = onTick;
+      worker.onerror = (event) => {
+        // Worker が動かなかった時（CSP など）は、間引かれるがページのタイマーで続ける。
+        event?.preventDefault?.();
+        console.warn("非表示の間の入力の送信に Worker を使えなかったため、ページのタイマーで続けます。");
+        if (hiddenInputPump?.worker === worker) {
+          worker.terminate();
+          hiddenInputPump = { worker: null, intervalId: setInterval(onTick, HIDDEN_INPUT_PUMP_INTERVAL_MS) };
+        }
+      };
+      worker.postMessage({ interval: HIDDEN_INPUT_PUMP_INTERVAL_MS });
+      return { worker, intervalId: null };
+    } catch (error) {
+      console.warn("非表示の間の入力の送信に Worker を使えなかったため、ページのタイマーで続けます。", error);
+      return { worker: null, intervalId: setInterval(onTick, HIDDEN_INPUT_PUMP_INTERVAL_MS) };
+    }
+  }
+
+  function startHiddenInputPump() {
+    if (hiddenInputPump) return;
+    hiddenInputPumpLastTimestamp = 0;
+    hiddenInputPump = createHiddenInputPumpTimer(hiddenInputPumpTick);
+  }
+
+  function stopHiddenInputPump() {
+    if (!hiddenInputPump) return;
+    const { worker, intervalId } = hiddenInputPump;
+    hiddenInputPump = null;
+    if (worker) {
+      try {
+        worker.postMessage({ interval: 0 });
+      } catch {
+        // 止まっている Worker への送信の失敗は無視して、そのまま終わらせる。
+      }
+      worker.terminate();
+    }
+    if (intervalId !== null) clearInterval(intervalId);
+  }
+
+  function syncHiddenInputPump() {
+    if (hiddenInputPumpShouldRun()) startHiddenInputPump();
+    else stopHiddenInputPump();
+  }
+
+  function hiddenInputPumpTick() {
+    if (!hiddenInputPumpShouldRun()) {
+      stopHiddenInputPump();
+      return;
+    }
+    const timestamp = performance.now();
+    try {
+      // 設定モードの間は、表示中と同じく送らない（tick も、設定モードの間は入力を進めない）。
+      if (setupModeActive() || state.rangePreviewDirection) {
+        hiddenInputPumpLastTimestamp = timestamp;
+        return;
+      }
+      // 顔の検出も rAF で回っているため、非表示の間は 1 回分ずつここで進める。
+      faceTracker?.detectOnce?.();
+      if (!hiddenInputPumpLastTimestamp) hiddenInputPumpLastTimestamp = timestamp;
+      const delta = Math.max(0, Math.min(HIDDEN_INPUT_PUMP_MAX_DELTA_SECONDS, (timestamp - hiddenInputPumpLastTimestamp) / 1000));
+      hiddenInputPumpLastTimestamp = timestamp;
+      advanceInputFrame(timestamp, delta);
+    } catch (error) {
+      if (timestamp - lastTickErrorLogAt > TICK_ERROR_LOG_INTERVAL_MS) {
+        lastTickErrorLogAt = timestamp;
+        console.error("[hidden input pump] error:", error);
+      }
+    }
+  }
+
   let lastTickErrorLogAt = 0;
   const TICK_ERROR_LOG_INTERVAL_MS = 2000;
   function tick(timestamp) {
@@ -13416,24 +13553,7 @@
         return;
       }
 
-      animationSeconds += delta;
-
-      if (OBS_MODE) {
-        applyObsExternalTarget(timestamp);
-      } else {
-        updateIdleMotionTarget(timestamp);
-      }
-      if (state.editMode) {
-        setEditPreviewFromKey();
-      } else {
-        const follow60 = clamp(state.followSpeed / 100, 0.02, 0.5);
-        const follow = frameIndependentLerpFactor(follow60, delta);
-        state.angleX += (state.targetX - state.angleX) * follow;
-        state.angleY += (state.targetY - state.angleY) * follow;
-      }
-      maybeTriggerPoseSettleBlink(timestamp, delta);
-      updateVoice(timestamp, delta);
-      publishObsInput(timestamp);
+      advanceInputFrame(timestamp, delta);
       advanceBlinkEvent(timestamp);
       updateHairPhysics(delta);
       updateItemDepthMotion(delta);
@@ -13841,10 +13961,13 @@
     } else {
       pauseMainAnimationLoop();
     }
+    // 非表示の間は、OBS 連携が ON なら入力だけを送り続ける（表示に戻ったら tick に戻す）。
+    syncHiddenInputPump();
   }
 
   function shutdownResources() {
     pauseMainAnimationLoop();
+    stopHiddenInputPump();
     closeObsEventSource();
     clearTimeout(blinkTimer);
     audioEngine.close().catch(() => {});
@@ -13864,6 +13987,7 @@
 
   function restoreResourcesAfterPageShow(event) {
     resumeMainAnimationLoop();
+    syncHiddenInputPump();
     if (event.persisted) {
       resetMeshRendererAfterAvatarImageChange();
     }

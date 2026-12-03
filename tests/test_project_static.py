@@ -1389,6 +1389,35 @@ class ProjectStaticTests(unittest.TestCase):
         self.assertIn("await thumbnailPromise", package_body)
         self.assertNotIn("canvas.toBlob(", package_body)
 
+    def test_hidden_editor_keeps_sending_obs_input(self) -> None:
+        app = self.read_text("app.js")
+        html = self.read_text("index.html")
+        server = self.read_text("scripts/run_local_server.py")
+        # 非表示の間は rAF が止まる。入力（向き・追従・声）と送信を描画から切り出し、Worker のタイマーで回す。
+        tick_body = self.js_function_body(app, "function tick(")
+        self.assertIn("advanceInputFrame(timestamp, delta);", tick_body)
+        self.assertNotIn("publishObsInput(", tick_body)
+        self.assertLess(tick_body.index("render();\n        return;"), tick_body.index("advanceInputFrame(timestamp, delta);"))
+        input_body = self.js_function_body(app, "function advanceInputFrame(")
+        for fragment in ["updateIdleMotionTarget(timestamp)", "updateVoice(timestamp, delta)", "publishObsInput(timestamp)"]:
+            self.assertIn(fragment, input_body)
+        # 表示の切り替わり・OBS 連携の切り替え・ページの終了と復帰で、止め忘れ・始め忘れがないこと。
+        self.assertIn("syncHiddenInputPump();", self.js_function_body(app, "function resetFrameTimingOnResume("))
+        self.assertIn("syncHiddenInputPump();", self.js_function_body(app, "function setObsPublishEnabled("))
+        self.assertIn("syncHiddenInputPump();", self.js_function_body(app, "function restoreGlobalRuntimeSettings("))
+        self.assertIn("syncHiddenInputPump();", self.js_function_body(app, "function restoreResourcesAfterPageShow("))
+        self.assertIn("stopHiddenInputPump();", self.js_function_body(app, "function shutdownResources("))
+        # 顔の検出も rAF で回るため、1 回分を非表示の間に呼べるようにする。
+        self.assertIn("detectStep();", self.js_function_body(app, "function detectLoop("))
+        self.assertIn("detectOnce: detectStep,", app)
+        self.assertIn("faceTracker?.detectOnce?.();", self.js_function_body(app, "function hiddenInputPumpTick("))
+        # Blob URL の Worker を使うため、CSP（ページとサーバーの両方）で blob: の Worker を許す。
+        meta_match = re.search(r'http-equiv="Content-Security-Policy"\s+content="([^"]+)"', html, re.S)
+        self.assertIsNotNone(meta_match)
+        self.assertEqual(self.csp_directive_map(meta_match.group(1))["worker-src"], "worker-src 'self' blob:")
+        server_csp = self.python_string_constant(server, "CONTENT_SECURITY_POLICY")
+        self.assertEqual(self.csp_directive_map(server_csp)["worker-src"], "worker-src 'self' blob:")
+
     def test_character_replace_and_export_wait_for_library(self) -> None:
         app = self.read_text("app.js")
         # キャラ管理の準備が終わるまで（成功でも失敗でも、素材を読めなかった時も）置き換え・書き出しを断る。
